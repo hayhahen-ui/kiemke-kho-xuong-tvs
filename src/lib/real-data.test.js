@@ -71,6 +71,6 @@ test('cloud keyFor distinguishes BOM warehouseId/operation/supplyRoute and suppo
   const k1 = keyFor('bom', { catalogNo: 1, plant: 'LVF', warehouseId: 'LVF', productKey: 'M_C', operation: 'May', supplyRoute: 'A' });
   const k2 = keyFor('bom', { catalogNo: 1, plant: 'LVF', warehouseId: 'LVF', productKey: 'M_C', operation: 'Gò', supplyRoute: 'A' });
   assert.notEqual(k1, k2);
-  assert.equal(keyFor('workshop_count', { warehouseId: 'LAF', materialCode: '001', unit: 'mét' }), 'LAF|001|mét');
-  assert.equal(keyFor('material_issue', { warehouseId: 'HOA_MAU_LAF', po: 'PO1', stage: 'CÁN VẢI', materialCode: '002', unit: 'KÍ' }), 'HOA_MAU_LAF|PO1|CÁN VẢI|002|KÍ');
+  assert.equal(keyFor('workshop_count', { warehouseId: 'LAF', materialCode: '001', unit: 'mét' }), 'LAF|001|mét|');
+  assert.equal(keyFor('material_issue', { warehouseId: 'HOA_MAU_LAF', po: 'PO1', stage: 'CÁN VẢI', materialCode: '002', unit: 'KÍ' }), 'HOA_MAU_LAF|PO1|CÁN VẢI|002|KÍ|');
 });
