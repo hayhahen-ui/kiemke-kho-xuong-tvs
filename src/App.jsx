@@ -10,7 +10,7 @@ import { createTaskWorkbook, importTaskWorkbook, taskFilename } from './lib/task
 import { loadLocalState, saveLocalState } from './lib/local-db.js';
 import { supabase, cloudMode } from './lib/supabase.js';
 import { ensureWorkspace, loadWorkspaceRecords, saveWorkspaceRecords } from './lib/cloud.js';
-import { calculateInventorySnapshot, readIssuedWorkbook, createIssuedTemplate, createSnapshotWorkbook, readCountWorkbook, readWorkshopCounts, createCountTemplate, compareSnapshotCounts, mergeRowsByMaterialName, readMaterialIssueWorkbook, readBomDemandWorkbook, buildStageExplanationRows, classifyWarehouseIssues } from './lib/inventory-snapshot.js';
+import { applyManualCount, calculateInventorySnapshot, readIssuedWorkbook, createIssuedTemplate, createSnapshotWorkbook, readCountWorkbook, readWorkshopCounts, createCountTemplate, compareSnapshotCounts, mergeRowsByMaterialName, readMaterialIssueWorkbook, readBomDemandWorkbook, buildStageExplanationRows, classifyWarehouseIssues } from './lib/inventory-snapshot.js';
 import { fetchRealDataBundle } from './lib/real-data.js';
 import { readWorkshopWipReport, reconcileWorkshopWip, createWipReconcileWorkbook } from './lib/wip-reconcile.js';
 
@@ -1224,26 +1224,12 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
   const importMaterialIssues = async (file) => { try { const result=await readMaterialIssueWorkbook(file); if (onSaveMaterialIssues) await onSaveMaterialIssues(result.rows, file.name); setError(''); } catch(e) { setError(e.message || 'Không đọc được file thực xuất kho tổng.'); } };
   const importBomDemand = async (file) => { try { const result=await readBomDemandWorkbook(file, { workshopCounts: data.workshopCounts?.rows || [], materialIssues, materials: data.materials || [] }); if (onSaveBomDemand) await onSaveBomDemand(result.rows, file.name); setError(''); } catch(e) { setError(e.message || 'Không đọc được file DM nhu cầu theo BOM.'); } };
   const updateManualCount = async (row, rawValue) => {
-    // A merged row stands for several material codes; writing one number would store it
-    // on the first code and delete the counts of the others. Split the row first.
-    if ((row.materialCodes || []).length > 1) {
-      setError(`Dòng "${row.materialCode}" gộp ${row.materialCodes.length} mã — bấm "Tách theo mã" rồi nhập số đếm cho từng mã.`);
-      return;
-    }
-    const trimmed = String(rawValue ?? '').trim();
-    const numericVal = trimmed === '' ? null : Number(trimmed.replace(',', '.'));
-    if (numericVal !== null && (!Number.isFinite(numericVal) || numericVal < 0)) return;
-    const codesInRow = row.materialCodes?.length ? row.materialCodes : [row.materialCode];
-    const canon = (v) => (/^\d+$/.test(String(v).trim()) ? String(v).trim().replace(/^0+(?=\d)/, '') : String(v).trim().toUpperCase());
-    const codeSet = new Set(codesInRow.map(canon));
-    const unitNorm = String(row.unit || '').trim().toUpperCase();
-    const filtered = countRows.filter((c) => !(c.warehouseId === selectedWarehouse && codeSet.has(canon(c.materialCode)) && String(c.unit || '').trim().toUpperCase() === unitNorm));
-    if (numericVal !== null) {
-      filtered.push({ warehouseId: selectedWarehouse, materialCode: codesInRow[0], materialName: row.materialName, unit: row.unit, quantity: numericVal });
-    }
+    const res = applyManualCount(countRows, selectedWarehouse, row, rawValue);
+    if (res.error) { setError(res.error); return; }
+    if (res.ignore) return;
     const baseMeta = data.workshopCounts || { warnings: [], dates: null };
-    const nextPayload = { ...baseMeta, rows: filtered };
-    if (customCounts) setCustomCounts({ ...customCounts, rows: filtered });
+    const nextPayload = { ...baseMeta, rows: res.rows };
+    if (customCounts) setCustomCounts({ ...customCounts, rows: res.rows });
     if (onSaveCounts) await onSaveCounts(nextPayload);
   };
   const exportResult = async () => { try { const effectiveModeLabel = data.confirmedWip?.active && mode !== 'issued' ? `Số dở dang đã chốt LAF/LVF (${data.confirmedWip.confirmedAt ? new Date(data.confirmedWip.confirmedAt).toLocaleString('vi-VN') : ''})` : labels[mode]; const bytes=await createSnapshotWorkbook(calc,{asOf,warehouse:selectedWarehouseInfo?.name,warehouseId:selectedWarehouse,modeLabel:effectiveModeLabel,groupByName,timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,progressSource:data.importMeta?.['production-orders']?.sourceFile || '',normSource:data.importMeta?.['chemical-norms:' + selectedWarehouse]?.sourceFile || 'BOM hoặc nguồn chưa ghi tên',issuedSource:issuedFile,countSource:countFile + (countNotes ? ' | ' + Object.values(countNotes.dates).join(' | ') + ' | Lưu ý: mốc đếm có thể khác mốc tiến độ; đối chiếu chỉ tạm tính.' : ''),comparison: comparison ? displaySummary : null,summaryRows: displaySummary,productionOrders:data.productionOrders || [],materialIssues,lvfStage}); download(bytes,`Ton_kiem_ke_${selectedWarehouse}.xlsx`); setError(''); } catch(e) {setError(e.message || 'Không xuất được file.');} };

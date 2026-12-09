@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import ExcelJS from 'exceljs';
 import { keyFor, loadWorkspaceRecords, saveWorkspaceRecords } from './cloud.js';
+import { applyManualCount, createCountTemplate, readCountWorkbook, readWorkshopCounts } from './inventory-snapshot.js';
 
 function createMemorySupabase(initialRows = []) {
   const store = new Map();
@@ -186,4 +188,118 @@ test('saveWorkspaceRecords migrates legacy 5-segment material_issue keys and kee
   assert.equal(byColor.get(''), 8);
   assert.equal(byColor.get('AETF'), 20);
   assert.equal(byColor.get('A0QM'), 30);
+});
+
+test('readWorkshopCounts preserves catalog colors separately and round-trips through saveWorkspaceRecords/loadWorkspaceRecords', async () => {
+  const wb = new ExcelJS.Workbook();
+  const cat = wb.addWorksheet('1_Danh_Muc_Va_Ma_Tran_BOM');
+  // STT 149 & 150 share materialCode 008961 + unit mét in LAF, differing only in column E (C5)
+  cat.getRow(6).values = [149, 'LAF', '008961', 'VẢI COTTON FY020', '4854 - BLACK (A0QM)', 'mét'];
+  cat.getRow(7).values = [150, 'LAF', '008961', 'VẢI COTTON FY020', '3862 - DARK BROWN (AETF)', 'mét'];
+  // STT 214 uses shared placeholder -> materialColor must be ''
+  cat.getRow(8).values = [214, 'LAF', '009474', 'MỰC TPU 102', 'Dùng chung theo BOM', 'KÍ'];
+
+  for (const name of ['2_Kho_Hoa_Mau', '3_Kho_Xuong_LAF', '4_Kho_Xuong_LVF']) {
+    const s = wb.addWorksheet(name);
+    s.getCell('B16').value = 'STT danh mục';
+    s.getCell('M16').value = 'Kiểm kê thực tế';
+  }
+  const laf = wb.getWorksheet('3_Kho_Xuong_LAF');
+  laf.getCell('B17').value = 149; laf.getCell('E17').value = '4854 - BLACK (A0QM)'; laf.getCell('M17').value = 4581.95;
+  laf.getCell('B18').value = 150; laf.getCell('E18').value = '3862 - DARK BROWN (AETF)'; laf.getCell('M18').value = 168.45;
+  laf.getCell('B19').value = 214; laf.getCell('E19').value = 'Tất cả ĐH ở Bảng A'; laf.getCell('M19').value = 30;
+
+  const buf = await wb.xlsx.writeBuffer();
+  const parsed = await readWorkshopCounts({ arrayBuffer: async () => buf });
+  assert.equal(parsed.rows.length, 3);
+
+  const a0qm = parsed.rows.find((r) => r.materialCode === '008961' && r.materialColor === 'BLACK (A0QM)');
+  const aetf = parsed.rows.find((r) => r.materialCode === '008961' && r.materialColor === 'DARK BROWN (AETF)');
+  const colorless = parsed.rows.find((r) => r.materialCode === '009474');
+  assert.ok(a0qm);
+  assert.ok(aetf);
+  assert.ok(colorless);
+  assert.equal(a0qm.quantity, 4581.95);
+  assert.equal(aetf.quantity, 168.45);
+  assert.equal(colorless.materialColor, '');
+  assert.equal(colorless.quantity, 30);
+  assert.deepEqual(a0qm.sourceRows, ['3_Kho_Xuong_LAF!M17 (STT 149)']);
+  assert.deepEqual(aetf.sourceRows, ['3_Kho_Xuong_LAF!M18 (STT 150)']);
+
+  const client = createMemorySupabase();
+  await saveWorkspaceRecords(client, 'ws-real', 'u-1', { workshopCounts: parsed }, ['workshop_count']);
+  assert.equal(client.store.size, 3);
+  assert.equal(client.store.has('ws-real|workshop_count|LAF|008961|mét|BLACK (A0QM)'), true);
+  assert.equal(client.store.has('ws-real|workshop_count|LAF|008961|mét|DARK BROWN (AETF)'), true);
+  assert.equal(client.store.has('ws-real|workshop_count|LAF|009474|KÍ|'), true);
+
+  const loaded = await loadWorkspaceRecords(client, 'ws-real');
+  assert.equal(loaded.workshopCounts.rows.length, 3);
+});
+
+test('createCountTemplate includes Code màu and readCountWorkbook allows distinct colors while rejecting identical color duplicates', async () => {
+  const tplBuf = await createCountTemplate();
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(tplBuf);
+  const s = wb.getWorksheet('KiemDem');
+  const headers = [1, 2, 3, 4, 5, 6].map((c) => s.getRow(1).getCell(c).value);
+  assert.deepEqual(headers, ['Kho', 'Mã vật tư', 'Tên vật tư', 'Code màu', 'Đơn vị', 'Số đếm thực tế']);
+
+  s.addRow(['Kho xưởng LAF', '003420', 'Vải cotton', 'AETF', 'MÉT', 45]);
+  s.addRow(['Kho xưởng LAF', '003420', 'Vải cotton', 'A0QM', 'MÉT', 90]);
+  s.addRow(['Kho xưởng LAF', '009474', 'Mực TPU', '', 'KÍ', 30]);
+  const validBuf = await wb.xlsx.writeBuffer();
+  const rows = await readCountWorkbook({ arrayBuffer: async () => validBuf });
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].materialColor, 'AETF');
+  assert.equal(rows[1].materialColor, 'A0QM');
+  assert.equal(rows[2].materialColor, '');
+
+  // Exact duplicate (same warehouse, code, normalized color, unit) must still throw
+  s.addRow(['Kho xưởng LAF', '003420', 'Vải cotton', ' aetf ', 'MÉT', 12]);
+  const dupBuf = await wb.xlsx.writeBuffer();
+  await assert.rejects(() => readCountWorkbook({ arrayBuffer: async () => dupBuf }), /Trùng kho\/mã vật tư\/code màu\/đơn vị/);
+});
+
+test('readCountWorkbook remains backward-compatible with legacy 5-column Mau_Kiem_Dem files without Code màu column', async () => {
+  const wb = new ExcelJS.Workbook();
+  const s = wb.addWorksheet('KiemDem');
+  s.addRow(['Kho', 'Mã vật tư', 'Tên vật tư', 'Đơn vị', 'Số đếm thực tế']);
+  s.addRow(['Kho xưởng LAF', '009910', 'Giấy Roki', 'TỜ', 1762.72]);
+  const buf = await wb.xlsx.writeBuffer();
+  const rows = await readCountWorkbook({ arrayBuffer: async () => buf });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].materialColor, '');
+  assert.equal(rows[0].quantity, 1762.72);
+});
+
+test('applyManualCount updates only the matching materialColor variant, blocks merged multi-code rows, and saves cleanly', async () => {
+  const initial = [
+    { warehouseId: 'LAF', materialCode: '003420', materialName: 'Vải cotton', materialColor: 'AETF', unit: 'MÉT', quantity: 40 },
+    { warehouseId: 'LAF', materialCode: '003420', materialName: 'Vải cotton', materialColor: 'A0QM', unit: 'MÉT', quantity: 80 },
+  ];
+  const updated = applyManualCount(initial, 'LAF', {
+    materialCode: '003420',
+    materialCodes: ['003420'],
+    materialName: 'Vải cotton',
+    materialColor: 'AETF',
+    unit: 'MÉT',
+  }, '55.5');
+  assert.equal(updated.error, undefined);
+  assert.equal(updated.rows.length, 2);
+  assert.equal(updated.rows.find((r) => r.materialColor === 'A0QM').quantity, 80);
+  assert.equal(updated.rows.find((r) => r.materialColor === 'AETF').quantity, 55.5);
+
+  const blocked = applyManualCount(updated.rows, 'LAF', {
+    materialCode: '003362 / 009218',
+    materialCodes: ['003362', '009218'],
+    materialName: 'CAO SU 3L',
+    materialColor: '',
+    unit: 'KÍ',
+  }, '100');
+  assert.match(blocked.error, /gộp 2 mã/);
+
+  const client = createMemorySupabase();
+  await saveWorkspaceRecords(client, 'ws-manual', 'u-1', { workshopCounts: { rows: updated.rows } }, ['workshop_count']);
+  assert.equal(client.store.size, 2);
 });

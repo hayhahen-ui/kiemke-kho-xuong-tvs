@@ -674,25 +674,71 @@ export function mergeRowsByMaterialName(rows) {
   }
   return merged;
 }
+export function applyManualCount(countRows, warehouseId, row, rawValue) {
+  // A merged row stands for several material codes; writing one number would store it
+  // on the first code and delete the counts of the others. Split the row first.
+  if ((row.materialCodes || []).length > 1) {
+    return { error: `Dòng "${row.materialCode}" gộp ${row.materialCodes.length} mã — bấm "Tách theo mã" rồi nhập số đếm cho từng mã.` };
+  }
+  const trimmed = String(rawValue ?? '').trim();
+  const numericVal = trimmed === '' ? null : Number(trimmed.replace(',', '.'));
+  if (numericVal !== null && (!Number.isFinite(numericVal) || numericVal < 0)) return { ignore: true };
+  const codesInRow = row.materialCodes?.length ? row.materialCodes : [row.materialCode];
+  const codeSet = new Set(codesInRow.map(canonicalCode));
+  const unitNorm = norm(row.unit);
+  const rowColor = String(row.materialColor || '').trim();
+  const colorNorm = norm(rowColor);
+  const filtered = (countRows || []).filter((c) => !(
+    c.warehouseId === warehouseId
+    && codeSet.has(canonicalCode(c.materialCode))
+    && norm(c.materialColor) === colorNorm
+    && norm(c.unit) === unitNorm
+  ));
+  if (numericVal !== null) {
+    filtered.push({
+      warehouseId,
+      materialCode: codesInRow[0],
+      materialName: row.materialName,
+      materialColor: rowColor,
+      unit: row.unit,
+      quantity: numericVal,
+    });
+  }
+  return { rows: filtered };
+}
+
 export async function readCountWorkbook(file) {
   const { default: ExcelJS }=await import('exceljs'); const wb=new ExcelJS.Workbook(); await wb.xlsx.load(await file.arrayBuffer());
   const s=wb.getWorksheet('KiemDem'); if(!s) throw new Error('Cần sheet KiemDem; hãy dùng file mẫu.');
   const headers={}; s.getRow(1).eachCell((c,i)=>{headers[compact(c.value)]=i;});
   const cols=['KHO','MAVATTU','TENVATTU','DONVI','SODEMTHUCTE'].map(x=>headers[x]);
   if(cols.some(x=>!x)) throw new Error('Thiếu cột Kho, Mã vật tư, Tên vật tư, Đơn vị hoặc Số đếm thực tế.');
+  const colorCol=headers.CODEMAU || headers.MAMAU || headers.MAUVATTU || headers.MAU || null;
   const rows=[]; const seen=new Set();
   for(let r=2;r<=s.rowCount;r++) {
-    const [warehouse,materialCode,materialName,unit,raw]=cols.map(c=>safeText(s.getCell(r,c).value)); if(![warehouse,materialCode,materialName,unit,raw].some(Boolean))continue;
+    const [warehouse,materialCode,materialName,unit,raw]=cols.map(c=>safeText(s.getCell(r,c).value));
+    const materialColor=colorCol ? safeText(s.getCell(r,colorCol).value) : '';
+    if(![warehouse,materialCode,materialName,materialColor,unit,raw].some(Boolean))continue;
     const warehouseId=warehouseAliases.get(compact(warehouse)); const quantity=raw===''?null:Number(raw.replace(',','.'));
     if(!warehouseId || !materialCode || !unit || quantity===null || !Number.isFinite(quantity) || quantity<0)throw new Error(`Dòng ${r} thiếu kho, mã, đơn vị hoặc số đếm hợp lệ.`);
-    const k=[warehouseId,materialCode,unit].map(norm).join('|'); if(seen.has(k))throw new Error(`Trùng kho/mã vật tư/đơn vị ở dòng ${r}.`); seen.add(k);
-    rows.push({warehouseId,materialCode,materialName,unit,quantity});
+    const k=[warehouseId,materialCode,materialColor,unit].map(norm).join('|'); if(seen.has(k))throw new Error(`Trùng kho/mã vật tư/code màu/đơn vị ở dòng ${r}.`); seen.add(k);
+    rows.push({warehouseId,materialCode,materialName,materialColor,unit,quantity});
   }
   if(!rows.length)throw new Error('File chưa có dòng kiểm đếm.'); return rows;
 }
 export async function createCountTemplate() {
   const { default:ExcelJS }=await import('exceljs'); const wb=new ExcelJS.Workbook(); const s=wb.addWorksheet('KiemDem');
-  s.addRow(['Kho','Mã vật tư','Tên vật tư','Đơn vị','Số đếm thực tế']); s.views=[{state:'frozen',ySplit:1}]; s.columns.forEach(c=>{c.width=25;}); return wb.xlsx.writeBuffer();
+  s.addRow(['Kho','Mã vật tư','Tên vật tư','Code màu','Đơn vị','Số đếm thực tế']); s.views=[{state:'frozen',ySplit:1}]; s.columns.forEach(c=>{c.width=25;}); return wb.xlsx.writeBuffer();
+}
+
+function parseWorkshopCountColor(raw) {
+  const s = safeText(raw);
+  if (!s) return '';
+  const n = norm(s);
+  if (n === '-' || n === 'DUNG CHUNG' || n.startsWith('DUNG CHUNG ') || n === 'TAT CA' || n.startsWith('TAT CA DH')) return '';
+  const m = /^\d+\s+-\s+(.+)$/.exec(s);
+  if (m && /[A-Za-zÀ-ỹ]/.test(m[1])) return m[1].trim();
+  return s;
 }
 
 // Read the supplied multi-sheet workbook directly. Sheet 2 explicitly allocates
@@ -704,10 +750,10 @@ export async function readWorkshopCounts(file) {
   if (!catalog) throw new Error('Không thấy sheet danh mục 1_Danh_Muc_Va_Ma_Tran_BOM.');
   const byCatalog=new Map();
   for (let r=6;r<=catalog.rowCount;r++) {
-    const id=safeText(catalog.getCell(r,1).value), code=catalog.getCell(r,3).text?.trim() || safeText(catalog.getCell(r,3).value), name=safeText(catalog.getCell(r,4).value), unit=safeText(catalog.getCell(r,6).value);
+    const id=safeText(catalog.getCell(r,1).value), code=catalog.getCell(r,3).text?.trim() || safeText(catalog.getCell(r,3).value), name=safeText(catalog.getCell(r,4).value), materialColor=parseWorkshopCountColor(catalog.getCell(r,5).value), unit=safeText(catalog.getCell(r,6).value);
     if (!/^\d+$/.test(id) || !code || !unit) continue;
     if (byCatalog.has(id)) throw new Error(`Trùng STT danh mục ${id}; không thể ghép an toàn.`);
-    byCatalog.set(id,{materialCode:code,materialName:name,unit});
+    byCatalog.set(id,{materialCode:code,materialName:name,materialColor,unit});
   }
   const specs=[['2_Kho_Hoa_Mau',''],['3_Kho_Xuong_LAF','LAF'],['4_Kho_Xuong_LVF','LVF']];
   const grouped=new Map(), warnings=[], dates={};
@@ -723,8 +769,9 @@ export async function readWorkshopCounts(file) {
       const material=byCatalog.get(id); const warehouseId=fixed || warehouseAliases.get(compact(s.getCell(r,20).value));
       const quantity=Number(raw.replace(',', '.'));
       if (!material || !warehouseId || !Number.isFinite(quantity) || quantity<0) { warnings.push(`${sheetName} dòng ${r}: thiếu danh mục, đơn vị, phân kho hoặc số đếm không hợp lệ.`); continue; }
-      const k=[warehouseId,material.materialCode,material.unit].map(norm).join('|');
-      if (!grouped.has(k)) grouped.set(k,{...material,warehouseId,quantity:0,sourceRows:[]});
+      const materialColor=material.materialColor || parseWorkshopCountColor(s.getCell(r,5).value);
+      const k=[warehouseId,material.materialCode,materialColor,material.unit].map(norm).join('|');
+      if (!grouped.has(k)) grouped.set(k,{...material,materialColor,warehouseId,quantity:0,sourceRows:[]});
       const x=grouped.get(k); x.quantity+=quantity; x.sourceRows.push(`${sheetName}!M${r} (STT ${id})`);
     }
   }
