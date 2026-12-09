@@ -16,6 +16,20 @@ export const money = (value, digits = 0) => new Intl.NumberFormat('vi-VN', {
   maximumFractionDigits: digits,
 }).format(Number(value) || 0);
 
+// A variance under 1e-4 is rounding noise inside one unit, not a real surplus.
+export const VARIANCE_TOLERANCE = 0.0001;
+export const varianceStatus = (variance) => {
+  const value = Number(variance);
+  if (!Number.isFinite(value) || Math.abs(value) <= VARIANCE_TOLERANCE) return 'Đủ';
+  return value > 0 ? 'Dư' : 'Thiếu';
+};
+// Variance cells show three decimals so a 0,004 surplus is never printed as 0,00.
+export const formatVariance = (value, digits = 3) => (
+  value === null || value === undefined || value === '' || !Number.isFinite(Number(value))
+    ? ''
+    : money(Number(value), digits)
+);
+
 export const productKey = (model, color) => `${String(model || '').trim()}_${String(color || '').trim()}`;
 export const productMappingKey = (row) => normalizeJoinKey(row.sourceProductCode)
   ? `CODE|${normalizeJoinKey(row.sourceProductCode)}`
@@ -142,7 +156,7 @@ function activeRows(rows, importMeta, taskId) {
   return batchId ? (rows || []).filter((row) => row.batchId === batchId) : (rows || []);
 }
 
-function productionOrderQuantity(order) {
+export function productionOrderQuantity(order) {
   if (order.productionQty !== undefined && order.productionQty !== null && order.productionQty !== '') {
     return Number(order.productionQty) || 0;
   }
@@ -155,7 +169,7 @@ function warehouseFromPlant(plant) {
   return '';
 }
 
-const validStageNum = (value) => (
+export const validStageNum = (value) => (
   value === '' || value === null || value === undefined || !Number.isFinite(Number(value)) || Number(value) < 0
     ? null
     : Number(value)
@@ -163,9 +177,24 @@ const validStageNum = (value) => (
 
 /**
  * Sequential production flow: Chặt (LAF_CUT) -> May (LVF_SEW) -> Gò (LVF_GO) -> Đóng thùng / Nhập kho / Xuất kho.
- * When a downstream stage has recorded > 0 pairs, upstream stages are inferred to have completed at least that many pairs.
+ * The recorded numbers are used as-is: progress is what the source workbook says.
  */
 export function resolveEffectiveStageQuantities(stageQuantities = {}) {
+  const stages = stageQuantities || {};
+  return {
+    ...stages,
+    LAF_CUT: validStageNum(stages.LAF_CUT),
+    LVF_SEW: validStageNum(stages.LVF_SEW),
+    LVF_GO: validStageNum(stages.LVF_GO),
+  };
+}
+
+/**
+ * Legacy stage inference, kept for explanation/reporting only. A downstream
+ * stage implies the upstream ones completed at least that many pairs. It never
+ * feeds the stock calculation.
+ */
+export function inferStageQuantities(stageQuantities = {}) {
   const stages = stageQuantities || {};
   const rawChat = validStageNum(stages.LAF_CUT);
   const rawMay = validStageNum(stages.LVF_SEW);
@@ -178,6 +207,58 @@ export function resolveEffectiveStageQuantities(stageQuantities = {}) {
   const LAF_CUT = LVF_SEW !== null && LVF_SEW > 0 ? Math.max(rawChat ?? 0, LVF_SEW) : rawChat;
 
   return { ...stages, LAF_CUT, LVF_SEW, LVF_GO };
+}
+
+/**
+ * Lists progress rows whose stages contradict each other (Gò > May > Chặt, a
+ * stage above the order quantity, or packed/received above the stage numbers).
+ * The stage numbers themselves are left untouched; this only asks for review.
+ */
+export function detectProgressAnomalies(orders = []) {
+  const rows = [];
+  for (const order of orders || []) {
+    const stages = order.stageQuantities || {};
+    const baseQty = productionOrderQuantity(order);
+    const cut = validStageNum(stages.LAF_CUT);
+    const sew = validStageNum(stages.LVF_SEW);
+    const go = validStageNum(stages.LVF_GO);
+    const packed = validStageNum(stages.PACKED);
+    const received = validStageNum(stages.RECEIVED);
+    const shipped = validStageNum(stages.SHIPPED);
+    const downstreamEnd = [received, packed, shipped].filter((value) => value !== null).reduce((max, value) => (max === null || value > max ? value : max), null);
+    const problems = [];
+    if (downstreamEnd !== null && downstreamEnd > 0) {
+      const missing = [];
+      if ((cut ?? 0) < downstreamEnd) missing.push(`Chặt=${cut === null ? 'trống' : money(cut)}`);
+      if ((sew ?? 0) < downstreamEnd) missing.push(`May=${sew === null ? 'trống' : money(sew)}`);
+      if ((go ?? 0) < downstreamEnd) missing.push(`Gò=${go === null ? 'trống' : money(go)}`);
+      if (missing.length) problems.push(`Đã đóng thùng/nhập kho ${money(downstreamEnd)} đôi nhưng tiến độ ghi thấp hơn (${missing.join(', ')}).`);
+    }
+    if (packed > (received ?? 0)) problems.push(`Đóng thùng (${money(packed)}) lớn hơn Nhập kho (${received ?? 'trống'}).`);
+    if (sew > (cut ?? 0)) problems.push(`May (${money(sew)}) lớn hơn Chặt (${cut === null ? 'trống' : money(cut)}).`);
+    if (go > (sew ?? 0)) problems.push(`Gò (${money(go)}) lớn hơn May (${sew === null ? 'trống' : money(sew)}).`);
+    if (go > (cut ?? 0)) problems.push(`Gò (${money(go)}) lớn hơn Chặt (${cut === null ? 'trống' : money(cut)}).`);
+    if (baseQty > 0) {
+      for (const [label, value] of [['Chặt', cut], ['May', sew], ['Gò', go]]) {
+        if (value !== null && value > baseQty) problems.push(`${label} (${money(value)}) lớn hơn số đôi đơn hàng (${money(baseQty)}).`);
+      }
+    }
+    if (!problems.length) continue;
+    rows.push({
+      orderNo: order.orderNo || '',
+      purchaseOrder: order.purchaseOrder || '',
+      model: order.model || '',
+      color: order.color || '',
+      baseQty,
+      cut,
+      sew,
+      go,
+      packed,
+      received,
+      message: `${problems.join(' ')} Số ghi nhận giữ nguyên, hệ thống không tự nâng.`,
+    });
+  }
+  return rows;
 }
 
 function stageQuantity(order, operation) {
@@ -244,7 +325,7 @@ export function getTheoreticalRequirements(data, warehouseId) {
         continue;
       }
       const rate = Number(norm.sourceQuantity) / sourceQty;
-      result.push({
+        result.push({
         warehouseId,
         sourceType: 'chemical',
         orderNo: norm.productionOrder,
@@ -292,7 +373,6 @@ export function getTheoreticalRequirements(data, warehouseId) {
       unmapped.push({ orderNo: order.orderNo, model: order.model, color: order.color, materialCode: norm.materialCode || '', materialName: norm.materialName || '', reason: 'Công đoạn không xác định hoặc tiến độ thiếu/không hợp lệ; cần đối chiếu.' });
       continue;
     }
-    if (basisQty <= 0) continue;
     const rate = Number(norm.sourceQuantity) / sourceQty;
     result.push({
       warehouseId,
@@ -380,7 +460,7 @@ export function getTheoreticalRequirements(data, warehouseId) {
     const bomLines = new Map();
     for (const key of productKeys) {
       for (const line of bomByProduct.get(key) || []) {
-        const identity = [line.catalogNo, line.warehouseId, line.productKey, line.rate, line.plant, line.operation, line.supplyRoute, line.size, line.process].join('|');
+        const identity = [line.catalogNo, line.materialCode, line.materialColor, line.unit, line.warehouseId, line.productKey, line.rate, line.plant, line.operation, line.supplyRoute, line.size, line.process].join('|');
         bomLines.set(identity, line);
       }
     }
@@ -422,8 +502,7 @@ export function getTheoreticalRequirements(data, warehouseId) {
         unmapped.push({ orderNo: order.orderNo, model: order.model, color: order.color, materialCode: code, materialName: material.name || '', reason: 'Công đoạn không xác định hoặc tiến độ thiếu/không hợp lệ (vượt SL lệnh); cần đối chiếu.' });
         continue;
       }
-      if (basisQty <= 0) continue;
-      result.push({
+        result.push({
         warehouseId,
         sourceType: 'direct',
         orderNo: order.orderNo,
@@ -434,7 +513,8 @@ export function getTheoreticalRequirements(data, warehouseId) {
         formulaName: '',
         materialCode: code || String(line.catalogNo || ''),
         materialName: material.name || line.materialName || '',
-        unit: material.unit || '',
+        materialColor: line.materialColor || '',
+        unit: line.unit || material.unit || '',
         specification: material.colorScope || '',
         rate: Number(line.rate) || 0,
         basisQty,
@@ -447,7 +527,25 @@ export function getTheoreticalRequirements(data, warehouseId) {
     }
     if (data._snapshotStrictCoverage && !hasTargetLine && !orderBomCoveredOrders.has(commandProductKey(order.orderNo, order))) unmapped.push({orderNo:order.orderNo,model:order.model,color:order.color,reason:'Có mã hàng-màu trong BOM nhưng chưa có dòng định mức trực tiếp xác định cho kho này; không kết luận bằng 0.'});
   }
-  return { rows: result.filter((row) => row.quantity > 0), unmapped, hasSource: orderBomRows.length > 0 || mappedSourceLocations.has(warehouseId) };
+  // One demand figure per (order, model, color, material). Duplicate BOM rows
+  // for the same material at different operations must not be added up; the
+  // row with the smallest basis quantity (deepest stage reached) wins, which is
+  // also what removes the double count of the confirmed-WIP path.
+  return { rows: deduplicateBomRows(result).filter((row) => row.quantity > 0), unmapped, hasSource: orderBomRows.length > 0 || mappedSourceLocations.has(warehouseId) };
+}
+
+export function deduplicateBomRows(rows) {
+  const selected = new Map();
+  for (const row of rows) {
+    if (!row.materialCode || !row.orderNo || !['direct', 'order-bom'].includes(row.sourceType)) {
+      selected.set(row, row);
+      continue;
+    }
+    const key = JSON.stringify([row.orderNo, row.model, row.color, row.materialCode, row.materialColor, row.unit].map(normalizeJoinKey));
+    const previous = selected.get(key);
+    if (!previous || row.basisQty < previous.basisQty) selected.set(key, row);
+  }
+  return [...selected.values()];
 }
 
 export function summarizeTheoreticalRequirements(rows) {
@@ -501,17 +599,27 @@ export function getMaterialNeed(data, material, plantId) {
     Number(line.catalogNo) === Number(material.catalogNo)
     && (!line.plant || line.plant === plantId)
   ));
+  // The same material can appear on several BOM rows (one per operation). The
+  // rate belongs to the product, so the largest row is used and never summed.
+  const variantsByProduct = new Map();
+  for (const line of materialsBOM) {
+    const rate = Number(line.rate || 0);
+    if (!variantsByProduct.has(line.productKey)) variantsByProduct.set(line.productKey, new Map());
+    const variants = variantsByProduct.get(line.productKey);
+    const variant = JSON.stringify([line.materialColor, line.unit || material.unit].map(normalizeJoinKey));
+    variants.set(variant, Math.max(variants.get(variant) ?? 0, rate));
+  }
+  const rateByProduct = new Map([...variantsByProduct].map(([product, variants]) =>
+    [product, [...variants.values()].reduce((sum, rate) => sum + rate, 0)]));
   let planned = 0;
   let wip = 0;
   for (const order of data.orders || []) {
-    const key = productKey(order.model, order.color);
-    for (const line of materialsBOM) {
-      if (line.productKey !== key) continue;
-      if (!order.plant || order.plant === plantId) {
-        planned += Number(line.rate || 0) * Number(order.plannedQty || 0);
-      }
-      wip += Number(line.rate || 0) * Number(order.progress?.[plantId] || 0);
+    const rate = rateByProduct.get(productKey(order.model, order.color));
+    if (rate === undefined) continue;
+    if (!order.plant || order.plant === plantId) {
+      planned += rate * Number(order.plannedQty || 0);
     }
+    wip += rate * Number(order.progress?.[plantId] || 0);
   }
   return { planned, wip };
 }
@@ -527,7 +635,7 @@ export function getInventoryRows(data, plantId) {
       const theoretical = received - need.wip;
       const variance = actual === null ? null : actual - theoretical;
       const hasActivity = received !== 0 || need.planned !== 0 || need.wip !== 0 || actual !== null;
-      const status = !hasActivity ? 'Chưa phát sinh' : actual === null ? 'Chưa kiểm kê' : Math.round((variance || 0) * 100) / 100 === 0 ? 'Đủ' : (variance || 0) > 0 ? 'Dư' : 'Thiếu';
+      const status = !hasActivity ? 'Chưa phát sinh' : actual === null ? 'Chưa kiểm kê' : varianceStatus(variance);
       return { ...material, plant: plantId, received, actual, plannedNeed: need.planned, wipNeed: need.wip, theoretical, variance, status };
     });
 }

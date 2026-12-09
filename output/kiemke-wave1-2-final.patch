@@ -1,0 +1,397 @@
+diff --git a/src/App.jsx b/src/App.jsx
+index 53723dc..6ea0ff9 100644
+--- a/src/App.jsx
++++ b/src/App.jsx
+@@ -5,7 +5,7 @@ import {
+   Gauge, GitBranch, Layers3, LogOut, Menu, Moon, Package, Plus, RefreshCw, Search, Settings2,
+   ShieldCheck, Sun, Upload, X,
+ } from 'lucide-react';
+-import { PLANTS, WAREHOUSES, detectProgressAnomalies, formatVariance, getInventoryRows, getPlantName, getPlantSummary, getTheoreticalRequirements, getWarehouseName, summarizeTheoreticalRequirements, inventoryKey, mergeWipProgress, money, orderKey, productKey, productMappingKey, resolveEffectiveStageQuantities, resolveOrderCommand, statusTone } from './lib/model.js';
++import { PLANTS, WAREHOUSES, VARIANCE_TOLERANCE, detectProgressAnomalies, formatVariance, getInventoryRows, getPlantName, getPlantSummary, getTheoreticalRequirements, getWarehouseName, summarizeTheoreticalRequirements, inventoryKey, mergeWipProgress, money, orderKey, productKey, productMappingKey, resolveEffectiveStageQuantities, resolveOrderCommand, statusTone } from './lib/model.js';
+ import { createTaskWorkbook, importTaskWorkbook, taskFilename } from './lib/task-workbooks.js';
+ import { loadLocalState, saveLocalState } from './lib/local-db.js';
+ import { supabase, cloudMode } from './lib/supabase.js';
+@@ -792,7 +792,7 @@ function Dashboard({ data, setPage, onOpenWarehouse }) {
+       const cmp = compareSnapshotCounts(snap, countRows, spec.id, { materialIssues, lvfStage: spec.lvfStage, productionOrders: data.productionOrders || [] });
+       const merged = mergeRowsByMaterialName(cmp);
+       const counted = merged.filter((r) => r.actual !== null && r.actual !== undefined).length;
+-      const withVariance = merged.filter((r) => r.variance !== null && r.variance !== undefined && Math.abs(r.variance) > 0.0001);
++      const withVariance = merged.filter((r) => r.variance !== null && r.variance !== undefined && Math.abs(r.variance) > VARIANCE_TOLERANCE);
+       const coveragePct = merged.length ? Math.round((counted / merged.length) * 100) : 0;
+       const byUnit = new Map();
+       for (const r of merged) {
+@@ -1172,7 +1172,7 @@ function InventoryPage({ data, rows, selectedPlant, setPlant, onUpdate }) {
+     <div className="plant-tabs">{PLANTS.map((plant) => <button key={plant.id} className={selectedPlant === plant.id ? 'active' : ''} onClick={() => setPlant(plant.id)}><span className={`plant-dot ${plant.color}`} />{plant.name}<b>{data.materials.filter((material) => material.plants?.includes(plant.id)).length}</b></button>)}</div>
+     <div className="metric-strip inventory-metrics"><MetricInline label="Mã danh mục" value={money(summary.count)} /><MetricInline label="Có phát sinh" value={money(summary.active)} /><MetricInline label="Đã kiểm kê" value={money(summary.enough + summary.surplus + summary.shortage)} /><MetricInline label="Dòng thiếu" value={money(summary.shortage)} /><MetricInline label="Dòng dư" value={money(summary.surplus)} /></div>
+     <section className="panel table-panel page-table-panel"><div className="table-toolbar"><div className="search-input"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Tìm mã hoặc tên vật tư..." /></div><div className="toolbar-right"><select className="select-compact" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}><option>Tất cả</option><option>Đủ</option><option>Dư</option><option>Thiếu</option><option>Chưa kiểm kê</option><option>Chưa phát sinh</option></select><button className="icon-button"><Filter size={17} /></button></div></div>
+-      {filtered.length ? <div className="table-scroll"><table className="inventory-table"><thead><tr><th>STT</th><th>MÃ VẬT TƯ / TÊN VẬT TƯ</th><th>PHẠM VI</th><th>ĐVT</th><th className="numeric">NHU CẦU BOM</th><th className="numeric">LĨNH VỀ</th><th className="numeric">SX WIP</th><th className="numeric">TỒN LÝ THUYẾT</th><th className="numeric">KIỂM KÊ THỰC TẾ</th><th className="numeric">CHÊNH LỆCH</th><th>TRẠNG THÁI</th></tr></thead><tbody>{filtered.map((row) => <tr key={`${row.plant}|${row.catalogNo}`}><td className="muted-cell">{row.catalogNo}</td><td><strong>{row.materialCode}</strong><small>{row.name}</small></td><td>{row.colorScope || '—'}</td><td>{row.unit || '—'}</td><td className="numeric">{money(Math.max(0, row.plannedNeed - row.wipNeed), 2)}</td><td className="numeric"><NumberInput className="cell-input numeric-input" value={row.received} onSave={(value) => onUpdate(row, 'received', value)} /></td><td className="numeric">{money(row.wipNeed, 2)}</td><td className="numeric strong-cell">{money(row.theoretical, 2)}</td><td className="numeric"><NumberInput className="cell-input numeric-input count-input" placeholder="Nhập số đếm" value={row.actual ?? ''} onSave={(value) => onUpdate(row, 'actual', value)} /></td><td className={`numeric ${row.variance < 0 ? 'text-danger' : row.variance > 0 ? 'text-warning' : ''}`}>{row.variance === null ? '—' : formatVariance(row.variance)}</td><td><StatusBadge status={row.status} /></td></tr>)}</tbody></table></div> : <EmptyState title="Chưa có vật tư cho khu vực này" text="Nhập danh mục từ file thống kê kho để tự chia mã theo nhà máy." action="Nhập Excel" onAction={() => window.dispatchEvent(new CustomEvent('open-import'))} />}
++      {filtered.length ? <div className="table-scroll"><table className="inventory-table"><thead><tr><th>STT</th><th>MÃ VẬT TƯ / TÊN VẬT TƯ</th><th>PHẠM VI</th><th>ĐVT</th><th className="numeric">NHU CẦU BOM</th><th className="numeric">LĨNH VỀ</th><th className="numeric">SX WIP</th><th className="numeric">TỒN LÝ THUYẾT</th><th className="numeric">KIỂM KÊ THỰC TẾ</th><th className="numeric">CHÊNH LỆCH</th><th>TRẠNG THÁI</th></tr></thead><tbody>{filtered.map((row) => <tr key={`${row.plant}|${row.catalogNo}`}><td className="muted-cell">{row.catalogNo}</td><td><strong>{row.materialCode}</strong><small>{row.name}</small></td><td>{row.colorScope || '—'}</td><td>{row.unit || '—'}</td><td className="numeric">{money(Math.max(0, row.plannedNeed - row.wipNeed), 2)}</td><td className="numeric"><NumberInput className="cell-input numeric-input" value={row.received} onSave={(value) => onUpdate(row, 'received', value)} /></td><td className="numeric">{money(row.wipNeed, 2)}</td><td className="numeric strong-cell">{money(row.theoretical, 2)}</td><td className="numeric"><NumberInput className="cell-input numeric-input count-input" placeholder="Nhập số đếm" value={row.actual ?? ''} onSave={(value) => onUpdate(row, 'actual', value)} /></td><td className={`numeric ${row.variance < -VARIANCE_TOLERANCE ? 'text-danger' : row.variance > VARIANCE_TOLERANCE ? 'text-warning' : ''}`}>{row.variance === null ? '—' : formatVariance(row.variance)}</td><td><StatusBadge status={row.status} /></td></tr>)}</tbody></table></div> : <EmptyState title="Chưa có vật tư cho khu vực này" text="Nhập danh mục từ file thống kê kho để tự chia mã theo nhà máy." action="Nhập Excel" onAction={() => window.dispatchEvent(new CustomEvent('open-import'))} />}
+       <div className="table-footnote"><span>Tồn lý thuyết = Lĩnh về − Sản xuất quy đổi WIP</span><span>{money(filtered.length)} / {money(rows.length)} mã</span></div>
+     </section>
+   </>;
+@@ -1212,7 +1212,7 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
+     if (!matchText) return false;
+     if (countFilter === 'Đã kiểm đếm') return r.actual !== null && r.actual !== undefined;
+     if (countFilter === 'Chưa đếm') return r.actual === null || r.actual === undefined;
+-    if (countFilter === 'Có chênh lệch') return r.variance !== null && r.variance !== undefined && Math.abs(r.variance) > 0.0001;
++    if (countFilter === 'Có chênh lệch') return r.variance !== null && r.variance !== undefined && Math.abs(r.variance) > VARIANCE_TOLERANCE;
+     return true;
+   });
+   const unmappedRows = useMemo(() => (calc.unmapped || []).filter(r => `${r.productionOrder || r.orderNo || ''} ${r.model || ''} ${r.color || ''} ${r.materialCode || ''} ${r.reason || ''}`.toLowerCase().includes(query.toLowerCase())), [calc.unmapped, query]);
+@@ -1273,6 +1273,7 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
+       </div>
+     </div></section>
+     {countNotes && <div className="mapping-warning"><CircleAlert size={16}/><span><strong>Số đếm theo mốc trong workbook — không mặc định trùng mốc tiến độ:</strong> {Object.entries(countNotes.dates).map(([k,v])=>`${k}: ${v}`).join(' · ')}. {countNotes.warnings.length} dòng kiểm đếm không ghép được hoặc không có kết quả công thức; cần kiểm tra nguồn. Đối chiếu chỉ tạm tính khi mốc không đồng nhất.{countNotes.warnings.length > 0 && <details><summary>Xem các dòng đã bỏ qua</summary><ul>{countNotes.warnings.map((w,i)=><li key={i}>{w}</li>)}</ul></details>}</span></div>}
++    <p className="helper-label">Tính theo số gốc đã nhập; không suy diễn công đoạn trước từ công đoạn sau.</p>
+     {progressAnomalies.length > 0 && <div className="mapping-warning progress-anomalies"><CircleAlert size={16}/><span><strong>{money(progressAnomalies.length)} đơn có tiến độ chưa khớp công đoạn.</strong> Số ghi nhận được giữ nguyên (hệ thống không tự nâng số Chặt/May/Gò), nên tồn lý thuyết bên dưới có thể cao hơn thực tế đã sản xuất.<details><summary>Xem {money(Math.min(progressAnomalies.length, 5))} đơn đầu tiên</summary><ul>{progressAnomalies.slice(0, 5).map((a) => <li key={`${a.orderNo}|${a.purchaseOrder}|${a.model}|${a.color}`}>{a.orderNo || a.purchaseOrder} · {a.model} {a.color}: {a.message}</li>)}{progressAnomalies.length > 5 && <li>… và {money(progressAnomalies.length - 5)} đơn khác (xem tab GiaiThich trong file Excel)</li>}</ul></details></span></div>}
+     {error && <div className="mapping-warning"><CircleAlert size={16}/>{error}</div>}
+     {!mode && <div className="mapping-warning"><CircleAlert size={16}/>Chọn cơ sở số đôi để tính; số đơn và số phát lệnh chỉ thay số đã lĩnh khi bạn chấp nhận giả định tương ứng.</div>}
+@@ -1306,7 +1307,7 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
+         </div>
+       </div>
+       {snapshotTab === 'summary' ? (
+-        calc.ready && (mode !== 'issued' || issuedRows.length) && rows.length ? <div className="table-scroll"><table><thead><tr><th>MÃ VẬT TƯ / TÊN</th><th>CODE MÀU</th><th>ĐVT</th><th className="numeric">SỐ CHỈ LỆNH</th><th className="numeric">TỒN THEO ĐỊNH MỨC</th>{comparison && <><th className="numeric">ĐÃ LÃNH KHO TỔNG (CL DỞ DANG)</th><th className="numeric">THỰC ĐẾM HIỆN TRƯỜNG</th><th className="numeric">CHÊNH LỆCH</th><th>ĐỐI CHIẾU</th></>}<th>CHI TIẾT</th></tr></thead><tbody>{rows.map(r=><tr key={`${r.materialCode}|${r.materialColor || ''}|${r.unit}`}><td><strong>{r.materialCode}</strong>{r.materialCodes?.length > 1 && <span className="pill-badge" style={{marginLeft:6,fontSize:11,padding:'1px 6px',borderRadius:999,background:'var(--accent-soft, #e0f2fe)',color:'var(--accent, #0369a1)'}}>Gộp {r.materialCodes.length} mã</span>}<small>{r.materialName}</small></td><td>{r.materialColor || '—'}</td><td>{r.unit}</td><td className="numeric">{money(r.orderCount)}</td><td className="numeric strong-cell">{r.quantity == null ? '—' : money(r.quantity,3)}</td>{comparison && <><td className="numeric">{r.issuedFromMain == null ? '—' : money(r.issuedFromMain,3)}</td><td className="numeric"><NumberInput className="cell-input numeric-input count-input" placeholder={r.materialCodes?.length > 1 ? 'Tách theo mã' : 'Nhập tay'} title={r.materialCodes?.length > 1 ? `Dòng gộp ${r.materialCodes.length} mã (${r.materialCodes.join(' / ')}). Bấm "Tách theo mã" để nhập số đếm từng mã.` : ''} disabled={r.materialCodes?.length > 1} value={r.actual ?? ''} onSave={(val)=>updateManualCount(r,val)} /></td><td className={`numeric ${(r.variance || 0) < 0 ? 'text-danger' : (r.variance || 0) > 0 ? 'text-warning' : ''}`}>{r.variance == null ? '—' : money(r.variance,3)}</td><td>{r.comparison}</td></>}<td>{r.details.length ? <button className="text-button" onClick={()=>setSelected(r)}>Theo đơn →</button> : '—'}</td></tr>)}</tbody></table></div> : <EmptyInline text={calc.hasSource ? 'Chưa có dòng kết quả phù hợp. Kiểm tra cơ sở, tiến độ, định mức và dòng cần rà soát.' : 'Chưa có nguồn định mức cho kho này. Kiểm tra tab ChuaGhep hoặc nạp định mức trong Tác vụ nhập liệu.'}/>
++        calc.ready && (mode !== 'issued' || issuedRows.length) && rows.length ? <div className="table-scroll"><table><thead><tr><th>MÃ VẬT TƯ / TÊN</th><th>CODE MÀU</th><th>ĐVT</th><th className="numeric">SỐ CHỈ LỆNH</th><th className="numeric">TỒN THEO ĐỊNH MỨC</th>{comparison && <><th className="numeric">ĐÃ LÃNH KHO TỔNG (CL DỞ DANG)</th><th className="numeric">THỰC ĐẾM HIỆN TRƯỜNG</th><th className="numeric">CHÊNH LỆCH</th><th>ĐỐI CHIẾU</th></>}<th>CHI TIẾT</th></tr></thead><tbody>{rows.map(r=><tr key={`${r.materialCode}|${r.materialColor || ''}|${r.unit}`}><td><strong>{r.materialCode}</strong>{r.materialCodes?.length > 1 && <span className="pill-badge" style={{marginLeft:6,fontSize:11,padding:'1px 6px',borderRadius:999,background:'var(--accent-soft, #e0f2fe)',color:'var(--accent, #0369a1)'}}>Gộp {r.materialCodes.length} mã</span>}<small>{r.materialName}</small></td><td>{r.materialColor || '—'}</td><td>{r.unit}</td><td className="numeric">{money(r.orderCount)}</td><td className="numeric strong-cell">{r.quantity == null ? '—' : money(r.quantity,3)}</td>{comparison && <><td className="numeric">{r.issuedFromMain == null ? '—' : money(r.issuedFromMain,3)}</td><td className="numeric"><NumberInput className="cell-input numeric-input count-input" placeholder={r.materialCodes?.length > 1 ? 'Tách theo mã' : 'Nhập tay'} title={r.materialCodes?.length > 1 ? `Dòng gộp ${r.materialCodes.length} mã (${r.materialCodes.join(' / ')}). Bấm "Tách theo mã" để nhập số đếm từng mã.` : ''} disabled={r.materialCodes?.length > 1} value={r.actual ?? ''} onSave={(val)=>updateManualCount(r,val)} /></td><td className={`numeric ${r.variance < -VARIANCE_TOLERANCE ? 'text-danger' : r.variance > VARIANCE_TOLERANCE ? 'text-warning' : ''}`}>{r.variance == null ? '—' : formatVariance(r.variance)}</td><td>{r.comparison}</td></>}<td>{r.details.length ? <button className="text-button" onClick={()=>setSelected(r)}>Theo đơn →</button> : '—'}</td></tr>)}</tbody></table></div> : <EmptyInline text={calc.hasSource ? 'Chưa có dòng kết quả phù hợp. Kiểm tra cơ sở, tiến độ, định mức và dòng cần rà soát.' : 'Chưa có nguồn định mức cho kho này. Kiểm tra tab ChuaGhep hoặc nạp định mức trong Tác vụ nhập liệu.'}/>
+       ) : (
+         unmappedRows.length ? <div className="table-scroll"><table><thead><tr><th>CHỈ LỆNH</th><th>MÃ HÀNG</th><th>MÀU</th><th>MÃ VẬT TƯ</th><th>LÝ DO CẦN RÀ SOÁT</th></tr></thead><tbody>{unmappedRows.slice(0, 500).map((r, i) => <tr key={i}><td><strong>{r.productionOrder || r.orderNo || '—'}</strong></td><td>{r.model || '—'}</td><td>{r.color || '—'}</td><td>{r.materialCode || '—'}</td><td>{r.reason || '—'}</td></tr>)}</tbody></table>{unmappedRows.length > 500 && <div className="table-footnote"><span>Đang hiển thị 500 / {money(unmappedRows.length)} dòng. Xuất Excel để xem toàn bộ.</span></div>}</div> : <EmptyInline text="Không có dòng nào cần rà soát cho kho này." />
+       )}
+@@ -1339,6 +1340,7 @@ function RequirementsPage({ data, selectedWarehouse, setWarehouse, onExport, onI
+     <div className="task-guidance"><FileSpreadsheet size={18} /><span><strong>Đây là nhu cầu, không phải tồn kho lý thuyết.</strong> Chưa trừ tồn hiện có hay cấp phát. Cơ sở tính: định mức hóa chất / đôi = Số lượng hóa chất ÷ SL đơn hàng nguồn; nhu cầu theo lệnh = định mức / đôi × SL lệnh SX. Với BOM trực tiếp có công đoạn, nhu cầu còn lại = định mức × max(0, SL lệnh SX − SL đã qua công đoạn).</span></div>
+     <div className="metric-strip inventory-metrics"><MetricInline label="MÃ VẬT TƯ CÓ NHU CẦU" value={money(summaries.length)} /><MetricInline label="CHỈ LỆNH CÓ NHU CẦU" value={money(orderCount)} /><MetricInline label="DÒNG ĐỊNH MỨC ĐÃ GHÉP" value={money(searchable.length)} /><MetricInline label="DÒNG CHƯA GHÉP / THIẾU KHO" value={money(current.unmapped.length)} /><MetricInline label="NGUỒN" value={current.hasSource ? 'Đã nạp' : 'Chưa có'} /></div>
+     {current.unmapped.length > 0 && <div className="mapping-warning"><CircleAlert size={16} /><span><strong>{money(current.unmapped.length)} dòng cần xử lý mapping.</strong> Vật tư đa nhà máy phải có kho nhận cụ thể; dòng định mức cũng cần khớp đúng chỉ lệnh, mã hàng và màu. Xuất file chi tiết để rà soát.</span></div>}
++    <p className="helper-label">Tính theo số gốc đã nhập; không suy diễn công đoạn trước từ công đoạn sau.</p>
+     {progressAnomalies.length > 0 && <div className="mapping-warning progress-anomalies"><CircleAlert size={16} /><span><strong>{money(progressAnomalies.length)} đơn có tiến độ chưa khớp công đoạn.</strong> Số ghi nhận được giữ nguyên, hệ thống không tự nâng, nên nhu cầu bên dưới có thể cao hơn thực tế đã sản xuất.<details><summary>Xem {money(Math.min(progressAnomalies.length, 5))} đơn đầu tiên</summary><ul>{progressAnomalies.slice(0, 5).map((a) => <li key={`${a.orderNo}|${a.purchaseOrder}|${a.model}|${a.color}`}>{a.orderNo || a.purchaseOrder} · {a.model} {a.color}: {a.message}</li>)}{progressAnomalies.length > 5 && <li>… và {money(progressAnomalies.length - 5)} đơn khác (xem tab GiaiThich trong file Excel)</li>}</ul></details></span></div>}
+     <section className="panel table-panel page-table-panel"><div className="table-toolbar"><div className="search-input"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Tìm mã vật tư, công đoạn, chỉ lệnh..." /></div><div className="toolbar-right"><span className="helper-label">{selected?.name}</span></div></div>
+       {missingSource ? <div className="requirements-empty"><div className="empty-icon"><Boxes size={20} /></div><strong>Chưa có nguồn định mức cho {selected?.name}</strong><span>{selected?.kind === 'chemical' ? 'Nguồn DM Hóa mẫu của khu vực này chưa được nhập. Hệ thống để trống kết quả, không lấy định mức của LAF thay thế.' : 'Chưa có BOM trực tiếp hoặc chưa khai báo kho nhận LAF/LVF trong danh mục.'}</span><label className="button button-primary button-small upload-control"><Upload size={14} />{busyTask === importTask ? 'Đang nhập...' : selected?.kind === 'chemical' ? 'Import định mức Hóa mẫu' : 'Import BOM trực tiếp'}<input type="file" accept=".xlsx,.xlsm" disabled={Boolean(busyTask)} onChange={(event) => { const file = event.target.files?.[0]; if (file) onImport(importTask, file); event.target.value = ''; }} /></label></div>
+diff --git a/src/lib/inventory-snapshot.js b/src/lib/inventory-snapshot.js
+index 59b501a..44b94a3 100644
+--- a/src/lib/inventory-snapshot.js
++++ b/src/lib/inventory-snapshot.js
+@@ -1,4 +1,4 @@
+-import { detectProgressAnomalies, getTheoreticalRequirements, normalizeJoinKey, resolveEffectiveStageQuantities, resolveOrderCommand, validStageNum, WAREHOUSES } from './model.js';
++import { deduplicateBomRows, productionOrderQuantity, detectProgressAnomalies, getTheoreticalRequirements, normalizeJoinKey, resolveEffectiveStageQuantities, resolveOrderCommand, validStageNum, WAREHOUSES } from './model.js';
+ 
+ const norm = normalizeJoinKey;
+ const active = (rows, meta, task) => meta?.[task]?.batchId ? (rows || []).filter((r) => r.batchId === meta[task].batchId) : (rows || []);
+@@ -16,7 +16,7 @@ export function snapshotStage(warehouseId, lvfStage) {
+ 
+ // Snapshot estimates NPL remaining for unfinished orders, not ledger stock. The basis
+ // choice is explicit; order quantity is the requested basis, not evidence of physical issue.
+-export function calculateInventorySnapshot(data, warehouseId, { mode, issuedRows = [], lvfStage = '' } = {}) {
++export function calculateInventorySnapshot(data, warehouseId, { mode, issuedRows = [], lvfStage = '', includeCompleted = false } = {}) {
+   if ((warehouseId === 'HOA_MAU_LVF' || warehouseId === 'LVF') && lvfStage === 'both') {
+     const chemical = warehouseId === 'HOA_MAU_LVF';
+     const materials = new Map((data.materials || []).map(m => [String(m.catalogNo),m]));
+@@ -33,12 +33,12 @@ export function calculateInventorySnapshot(data, warehouseId, { mode, issuedRows
+       const subset = chemical
+         ? {...data,chemicalNorms:(data.chemicalNorms||[]).filter(r=>r.warehouseId!=='HOA_MAU_LVF' || classify(r)===which)}
+         : {...data,chemicalNorms:(data.chemicalNorms||[]).filter(r=>r.warehouseId!=='LVF' || classify(r)===which),bom:(data.bom||[]).filter(r=>target(r)!=='LVF' || classify(r)===which)};
+-      return calculateInventorySnapshot(subset,warehouseId,{mode,issuedRows,lvfStage:which});
++      return calculateInventorySnapshot(subset,warehouseId,{mode,issuedRows,lvfStage:which,includeCompleted:!chemical});
+     };
+     const may=make('may'), go=make('go');
+     if (!may.ready || !go.ready) return {ready:false,rows:[],summary:[],unmapped:[],hasSource:false};
+-    const rows=[...may.rows,...go.rows]; const grouped=new Map();
+-    for (const r of rows) { if (!r.materialCode || !r.unit) continue; const k=[r.materialCode,r.unit].map(norm).join('|'); if(!grouped.has(k)) grouped.set(k,{materialCode:r.materialCode,materialName:r.materialName,unit:r.unit,quantity:0,details:[],orders:new Set()}); const x=grouped.get(k); x.quantity+=r.quantity; x.details.push(r); x.orders.add(key(r.orderNo,r.model,r.color)); }
++    const rows=deduplicateBomRows([...may.rows,...go.rows]).filter(row => row.quantity > 0); const grouped=new Map();
++    for (const r of rows) { if (!r.materialCode || !r.unit) continue; const k=[r.materialCode,r.materialColor,r.unit].map(norm).join('|'); if(!grouped.has(k)) grouped.set(k,{materialCode:r.materialCode,materialName:r.materialName,materialColor:r.materialColor || '',unit:r.unit,quantity:0,details:[],orders:new Set()}); const x=grouped.get(k); x.quantity+=r.quantity; x.details.push(r); x.orders.add(key(r.orderNo,r.model,r.color)); }
+     const summary=[...grouped.values()].map(({orders,...x})=>({...x,orderCount:orders.size})).sort((a,b)=>String(a.materialCode).localeCompare(String(b.materialCode),'vi'));
+     const union=new Set(norms.filter(classify).map(r=>key(r.productionOrder,r.model,r.color)));
+     const allChemical=WAREHOUSES.filter(w=>w.kind==='chemical').flatMap(w=>active(data.chemicalNorms,data.importMeta,`chemical-norms:${w.id}`).filter(r=>r.warehouseId===w.id));
+@@ -99,7 +99,7 @@ export function calculateInventorySnapshot(data, warehouseId, { mode, issuedRows
+     bases.set(key(order.orderNo,order.model,order.color),{qty,done,remaining});
+     // getTheoreticalRequirements uses release as its base; set stages to zero so
+     // the precomputed remainder is not subtracted again for direct BOM.
+-    return {...order, productionQty:remaining, stageQuantities:{...order.stageQuantities,LAF_CUT:0,LVF_SEW:0,LVF_GO:0}};
++    return {...order, productionQty:includeCompleted && qty > 0 && done === qty && frequencies.get(k) === 1 ? qty : remaining, stageQuantities:{...order.stageQuantities,LAF_CUT:0,LVF_SEW:0,LVF_GO:0}};
+   });
+   // Warehouse stages are authoritative. Explicit conflicting BOM stages require review.
+   const filteredBom = [];
+@@ -232,7 +232,11 @@ export function calculateInventorySnapshot(data, warehouseId, { mode, issuedRows
+   }
+   const calculated = getTheoreticalRequirements({ ...data, productionOrders:orders, orders, bom:filteredBom, _snapshotStrictCoverage:true, importMeta:{...data.importMeta, 'production-orders':undefined} }, warehouseId);
+   const rows = [
+-    ...calculated.rows.map(row => ({...row, ...(bases.get(key(row.orderNo,row.model,row.color)) || {}), stage:stage.label, basisType:`Còn lại tại ${stage.label}`})),
++    ...calculated.rows.map(row => {
++      const basis = bases.get(key(row.orderNo,row.model,row.color));
++      const completed = includeCompleted && basis?.remaining === 0;
++      return {...row, ...basis, basisQty:completed ? 0 : row.basisQty, quantity:completed ? 0 : row.quantity, stage:stage.label, basisType:`Còn lại tại ${stage.label}`};
++    }),
+     ...btpRows,
+   ];
+   const grouped = new Map();
+@@ -305,7 +309,7 @@ export function buildStageExplanationRows(productionOrders = [], materialIssues
+ export async function createSnapshotWorkbook(result, metadata) {
+   const { default: ExcelJS }=await import('exceljs'); const wb=new ExcelJS.Workbook();
+   const info=wb.addWorksheet('ThongTin');
+-  for (const row of [['Mốc kiểm kê',metadata.asOf],['Kho',metadata.warehouse],['Công đoạn',result.stage],['Cơ sở',metadata.modeLabel],['Cách gộp',metadata.groupByName ? 'Gộp theo tên vật tư (ghép chung mã)' : 'Tách theo mã vật tư'],['Múi giờ thiết bị',metadata.timeZone || ''],['File tiến độ',metadata.progressSource || ''],['File định mức',metadata.normSource || ''],['File số đôi đã lĩnh',metadata.issuedSource || ''],['File kiểm đếm',metadata.countSource || ''],['Ghi chú','Tính theo dữ liệu đã nạp hiện tại, không tự dựng lại dữ liệu quá khứ. Số dở dang theo định mức; không phải tồn sổ.'],['Cảnh báo','Kiểm tra ChuaGhep và GiaiThich; kết quả có thể chưa đầy đủ.']]) info.addRow(row); info.columns=[{width:25},{width:85}];
++  for (const row of [['Mốc kiểm kê',metadata.asOf],['Kho',metadata.warehouse],['Công đoạn',result.stage],['Cơ sở',metadata.modeLabel],['Cách gộp',metadata.groupByName ? 'Gộp theo tên vật tư (ghép chung mã)' : 'Tách theo mã vật tư'],['Múi giờ thiết bị',metadata.timeZone || ''],['File tiến độ',metadata.progressSource || ''],['File định mức',metadata.normSource || ''],['File số đôi đã lĩnh',metadata.issuedSource || ''],['File kiểm đếm',metadata.countSource || ''],['Ghi chú','Tính theo dữ liệu đã nạp hiện tại, không tự dựng lại dữ liệu quá khứ. Số dở dang theo định mức; không phải tồn sổ.'],['Quy tắc tiến độ','Tính theo số gốc đã nhập; không suy diễn công đoạn trước từ công đoạn sau.'],['Cảnh báo','Kiểm tra ChuaGhep và GiaiThich; kết quả có thể chưa đầy đủ.']]) info.addRow(row); info.columns=[{width:25},{width:85}];
+   const sum=wb.addWorksheet('TongHop'); sum.addRow(['Mã vật tư','Tên vật tư','Code màu','Đơn vị','Số chỉ lệnh','Tồn lý thuyết theo dở dang']);
+   if (metadata.comparison) { sum.getRow(1).getCell(7).value='Đã lãnh kho tổng (chỉ lệnh dở dang)'; sum.getRow(1).getCell(8).value='Kiểm đếm thực tế'; sum.getRow(1).getCell(9).value='Chênh lệch tạm tính'; sum.getRow(1).getCell(10).value='Ghi chú'; }
+   (metadata.comparison || metadata.summaryRows || result.summary).forEach(r=>sum.addRow([r.materialCode,r.materialName,r.materialColor || '',r.unit,r.orderCount,r.quantity, ...(metadata.comparison ? [r.issuedFromMain,r.actual,r.variance,r.comparison] : [])]));
+@@ -341,6 +345,8 @@ export async function createSnapshotWorkbook(result, metadata) {
+   }
+   sum.getColumn(1).width=24; sum.getColumn(2).width=52; sum.getColumn(3).width=24; sum.getColumn(4).width=8; sum.getColumn(10).width=34;
+   for (const c of [6,7,8,9]) sum.getColumn(c).numFmt='#,##0.00';
++  sum.getColumn(9).numFmt='#,##0.000';
++  recon.getColumn(11).numFmt='#,##0.000';
+   if (metadata.comparison) {
+     const yellow={ type:'pattern', pattern:'solid', fgColor:{ argb:'FFFFF2CC' } };
+     sum.eachRow((row)=>{ row.getCell(7).fill=yellow; });
+@@ -372,20 +378,12 @@ function progressStagesFor(warehouseId, lvfStage) {
+   if (warehouseId === 'LAF' || warehouseId === 'HOA_MAU_LAF') return ['LAF_CUT'];
+   if (warehouseId === 'LVF' || warehouseId === 'HOA_MAU_LVF') {
+     if (lvfStage === 'may') return ['LVF_SEW'];
+-    if (lvfStage === 'go') return ['LVF_GO'];
++    if (lvfStage === 'go' || (!lvfStage && warehouseId === 'LVF')) return ['LVF_GO'];
+     return ['LVF_SEW', 'LVF_GO'];
+   }
+   return [];
+ }
+ 
+-const stageDoneQty = (order, stageKeys) => {
+-  const stages = order.stageQuantities || {};
+-  const values = stageKeys.map((key) => validStageNum(stages[key]));
+-  const measurable = values.some((value) => value !== null);
+-  const done = values.reduce((max, value) => (value === null ? max : Math.max(max, value)), 0);
+-  return { done, measurable };
+-};
+-
+ /**
+  * Classify every main-warehouse issue line of the selected warehouse by the status of its PO.
+  * The PO status comes from the progress file itself: a PO with pairs still open at the
+@@ -403,10 +401,9 @@ export function classifyWarehouseIssues(materialIssues, result, warehouseId, { l
+   for (const order of productionOrders || []) {
+     const po = norm(order.purchaseOrder);
+     if (!po || !stageKeys.length) continue;
+-    const base = Number(order.productionQty ?? order.plannedQty) || 0;
+-    const { done, measurable } = stageDoneQty(order, stageKeys);
+-    if (!measurable || base <= 0) continue;
+-    if (Math.max(0, base - done) > 0) unfinishedProgressPOs.add(po);
++    const base = productionOrderQuantity(order);
++    const allComplete = base > 0 && stageKeys.every(key => validStageNum(order.stageQuantities?.[key]) === base);
++    if (!allComplete) unfinishedProgressPOs.add(po);
+   }
+   const out = [];
+   for (const row of materialIssues || []) {
+diff --git a/src/lib/inventory-snapshot.test.js b/src/lib/inventory-snapshot.test.js
+index 05675f2..717f372 100644
+--- a/src/lib/inventory-snapshot.test.js
++++ b/src/lib/inventory-snapshot.test.js
+@@ -242,7 +242,7 @@ test('TongHop issued column counts only WIP POs; ThucLanh_SoVoi_LyThuyet splits
+  const res={hasSource:true,orderCount:1,unmapped:[],stage:'Chặt',
+   rows:[{orderNo:'DH1',purchaseOrder:'PO-WIP',model:'C',color:'1',basisQty:10,materialCode:'003362',materialName:'CAO SU3L',unit:'KÍ',quantity:100}],
+   summary:[{materialCode:'003362',materialName:'CAO SU3L',unit:'KÍ',orderCount:1,quantity:100,details:[{orderNo:'DH1'}]}]};
+- const prod=[{orderNo:'DH1',purchaseOrder:'PO-WIP'},{orderNo:'DH2',purchaseOrder:'PO-DONE'}];
++ const prod=[{orderNo:'DH1',purchaseOrder:'PO-WIP'},{orderNo:'DH2',purchaseOrder:'PO-DONE',plannedQty:100,stageQuantities:{LAF_CUT:100}}];
+  const issues=[
+   {warehouseId:'HOA_MAU_LAF',po:'PO-WIP',materialCode:'003362',materialName:'CAO SU3L',unit:'KÍ',issuedQty:60},
+   {warehouseId:'HOA_MAU_LAF',po:'PO-DONE',materialCode:'003362',materialName:'CAO SU3L',unit:'KÍ',issuedQty:500},
+diff --git a/src/lib/model.js b/src/lib/model.js
+index 3f1815c..b191cd1 100644
+--- a/src/lib/model.js
++++ b/src/lib/model.js
+@@ -156,7 +156,7 @@ function activeRows(rows, importMeta, taskId) {
+   return batchId ? (rows || []).filter((row) => row.batchId === batchId) : (rows || []);
+ }
+ 
+-function productionOrderQuantity(order) {
++export function productionOrderQuantity(order) {
+   if (order.productionQty !== undefined && order.productionQty !== null && order.productionQty !== '') {
+     return Number(order.productionQty) || 0;
+   }
+@@ -234,9 +234,10 @@ export function detectProgressAnomalies(orders = []) {
+       if ((go ?? 0) < downstreamEnd) missing.push(`Gò=${go === null ? 'trống' : money(go)}`);
+       if (missing.length) problems.push(`Đã đóng thùng/nhập kho ${money(downstreamEnd)} đôi nhưng tiến độ ghi thấp hơn (${missing.join(', ')}).`);
+     }
+-    if (sew !== null && cut !== null && sew > cut) problems.push(`May (${money(sew)}) lớn hơn Chặt (${money(cut)}).`);
+-    if (go !== null && sew !== null && go > sew) problems.push(`Gò (${money(go)}) lớn hơn May (${money(sew)}).`);
+-    if (go !== null && cut !== null && go > cut) problems.push(`Gò (${money(go)}) lớn hơn Chặt (${money(cut)}).`);
++    if (packed > (received ?? 0)) problems.push(`Đóng thùng (${money(packed)}) lớn hơn Nhập kho (${received ?? 'trống'}).`);
++    if (sew > (cut ?? 0)) problems.push(`May (${money(sew)}) lớn hơn Chặt (${cut === null ? 'trống' : money(cut)}).`);
++    if (go > (sew ?? 0)) problems.push(`Gò (${money(go)}) lớn hơn May (${sew === null ? 'trống' : money(sew)}).`);
++    if (go > (cut ?? 0)) problems.push(`Gò (${money(go)}) lớn hơn Chặt (${cut === null ? 'trống' : money(cut)}).`);
+     if (baseQty > 0) {
+       for (const [label, value] of [['Chặt', cut], ['May', sew], ['Gò', go]]) {
+         if (value !== null && value > baseQty) problems.push(`${label} (${money(value)}) lớn hơn số đôi đơn hàng (${money(baseQty)}).`);
+@@ -249,11 +250,11 @@ export function detectProgressAnomalies(orders = []) {
+       model: order.model || '',
+       color: order.color || '',
+       baseQty,
+-      cut: cut ?? 0,
+-      sew: sew ?? 0,
+-      go: go ?? 0,
+-      packed: packed ?? 0,
+-      received: received ?? 0,
++      cut,
++      sew,
++      go,
++      packed,
++      received,
+       message: `${problems.join(' ')} Số ghi nhận giữ nguyên, hệ thống không tự nâng.`,
+     });
+   }
+@@ -324,7 +325,7 @@ export function getTheoreticalRequirements(data, warehouseId) {
+         continue;
+       }
+       const rate = Number(norm.sourceQuantity) / sourceQty;
+-      result.push({
++        result.push({
+         warehouseId,
+         sourceType: 'chemical',
+         orderNo: norm.productionOrder,
+@@ -372,7 +373,6 @@ export function getTheoreticalRequirements(data, warehouseId) {
+       unmapped.push({ orderNo: order.orderNo, model: order.model, color: order.color, materialCode: norm.materialCode || '', materialName: norm.materialName || '', reason: 'Công đoạn không xác định hoặc tiến độ thiếu/không hợp lệ; cần đối chiếu.' });
+       continue;
+     }
+-    if (basisQty <= 0) continue;
+     const rate = Number(norm.sourceQuantity) / sourceQty;
+     result.push({
+       warehouseId,
+@@ -460,7 +460,7 @@ export function getTheoreticalRequirements(data, warehouseId) {
+     const bomLines = new Map();
+     for (const key of productKeys) {
+       for (const line of bomByProduct.get(key) || []) {
+-        const identity = [line.catalogNo, line.warehouseId, line.productKey, line.rate, line.plant, line.operation, line.supplyRoute, line.size, line.process].join('|');
++        const identity = [line.catalogNo, line.materialCode, line.materialColor, line.unit, line.warehouseId, line.productKey, line.rate, line.plant, line.operation, line.supplyRoute, line.size, line.process].join('|');
+         bomLines.set(identity, line);
+       }
+     }
+@@ -502,8 +502,7 @@ export function getTheoreticalRequirements(data, warehouseId) {
+         unmapped.push({ orderNo: order.orderNo, model: order.model, color: order.color, materialCode: code, materialName: material.name || '', reason: 'Công đoạn không xác định hoặc tiến độ thiếu/không hợp lệ (vượt SL lệnh); cần đối chiếu.' });
+         continue;
+       }
+-      if (basisQty <= 0) continue;
+-      result.push({
++        result.push({
+         warehouseId,
+         sourceType: 'direct',
+         orderNo: order.orderNo,
+@@ -514,7 +513,8 @@ export function getTheoreticalRequirements(data, warehouseId) {
+         formulaName: '',
+         materialCode: code || String(line.catalogNo || ''),
+         materialName: material.name || line.materialName || '',
+-        unit: material.unit || '',
++        materialColor: line.materialColor || '',
++        unit: line.unit || material.unit || '',
+         specification: material.colorScope || '',
+         rate: Number(line.rate) || 0,
+         basisQty,
+@@ -531,16 +531,21 @@ export function getTheoreticalRequirements(data, warehouseId) {
+   // for the same material at different operations must not be added up; the
+   // row with the smallest basis quantity (deepest stage reached) wins, which is
+   // also what removes the double count of the confirmed-WIP path.
+-  const deduped = new Map();
+-  const undeduped = [];
+-  for (const row of result) {
+-    const codeKey = normalizeJoinKey(row.materialCode);
+-    if (!codeKey) { undeduped.push(row); continue; }
+-    const key = [row.orderNo, row.model, row.color, codeKey].map(normalizeJoinKey).join('|');
+-    const previous = deduped.get(key);
+-    if (!previous || Number(row.basisQty) < Number(previous.basisQty)) deduped.set(key, row);
++  return { rows: deduplicateBomRows(result).filter((row) => row.quantity > 0), unmapped, hasSource: orderBomRows.length > 0 || mappedSourceLocations.has(warehouseId) };
++}
++
++export function deduplicateBomRows(rows) {
++  const selected = new Map();
++  for (const row of rows) {
++    if (!row.materialCode || !row.orderNo || !['direct', 'order-bom'].includes(row.sourceType)) {
++      selected.set(row, row);
++      continue;
++    }
++    const key = JSON.stringify([row.orderNo, row.model, row.color, row.materialCode, row.materialColor, row.unit].map(normalizeJoinKey));
++    const previous = selected.get(key);
++    if (!previous || row.basisQty < previous.basisQty) selected.set(key, row);
+   }
+-  return { rows: [...deduped.values(), ...undeduped].filter((row) => row.quantity > 0), unmapped, hasSource: orderBomRows.length > 0 || mappedSourceLocations.has(warehouseId) };
++  return [...selected.values()];
+ }
+ 
+ export function summarizeTheoreticalRequirements(rows) {
+@@ -596,11 +601,16 @@ export function getMaterialNeed(data, material, plantId) {
+   ));
+   // The same material can appear on several BOM rows (one per operation). The
+   // rate belongs to the product, so the largest row is used and never summed.
+-  const rateByProduct = new Map();
++  const variantsByProduct = new Map();
+   for (const line of materialsBOM) {
+     const rate = Number(line.rate || 0);
+-    rateByProduct.set(line.productKey, Math.max(rateByProduct.get(line.productKey) ?? 0, rate));
++    if (!variantsByProduct.has(line.productKey)) variantsByProduct.set(line.productKey, new Map());
++    const variants = variantsByProduct.get(line.productKey);
++    const variant = JSON.stringify([line.materialColor, line.unit || material.unit].map(normalizeJoinKey));
++    variants.set(variant, Math.max(variants.get(variant) ?? 0, rate));
+   }
++  const rateByProduct = new Map([...variantsByProduct].map(([product, variants]) =>
++    [product, [...variants.values()].reduce((sum, rate) => sum + rate, 0)]));
+   let planned = 0;
+   let wip = 0;
+   for (const order of data.orders || []) {
+diff --git a/src/lib/wave1-regressions.test.js b/src/lib/wave1-regressions.test.js
+index 3b1888c..0162d64 100644
+--- a/src/lib/wave1-regressions.test.js
++++ b/src/lib/wave1-regressions.test.js
+@@ -120,3 +120,63 @@ test('variance under 1e-4 reads Đủ, 0,004 reads Dư, and the cell keeps three
+   assert.equal(formatVariance(0.004), '0,004');
+   assert.equal(formatVariance(0.00005), '0,000');
+ });
++
++for (const [description, overrides, expected] of [
++  ['direct material colours', {materialColor:'A0QM'}, 2],
++  ['direct material units', {unit:'kg'}, 2],
++  ['identical direct variant', {}, 1],
++]) {
++  test(description, () => {
++    const line = {...bomLine('Chặt'), materialColor:'AETF', unit:'m'};
++    const data = dataWith([line, {...line, ...overrides}]);
++    for (const rows of [getTheoreticalRequirements(data,'LAF').rows, calculateInventorySnapshot(data,'LAF',{mode:'planned'}).rows]) {
++      assert.equal(rows.length, expected);
++      assert.equal(totalQty(rows), 80 * expected);
++    }
++  });
++}
++
++for (const [description, second, expected] of [
++  ['order BOM preserves material colour', {materialColor:'A0QM'}, 160],
++  ['order BOM preserves unit', {unit:'kg'}, 160],
++  ['order BOM removes completed duplicate', {operation:'May'}, 0],
++]) {
++  test(description, () => {
++    const line = {warehouseId:'LAF',productionOrder:'DH1',model:'A',color:'1',materialCode:'M001',materialColor:'AETF',unit:'m',operation:'Chặt',sourceOrderQty:100,sourceQuantity:100};
++    const order = {...ORDER,stageQuantities:{LAF_CUT:20,LVF_SEW:100}};
++    const rows = getTheoreticalRequirements({productionOrders:[order],chemicalNorms:[line,{...line,...second}]},'LAF').rows;
++    assert.equal(totalQty(rows), expected);
++  });
++}
++
++for (const [description, sew, go, secondColour, expected] of [
++  ['combined factory stages select deepest', 20, 40, 'AETF', 60],
++  ['combined factory completed stage wins', 100, 40, 'AETF', 0],
++  ['combined factory colours stay separate', 20, 40, 'A0QM', 140],
++]) {
++  test(description, () => {
++    const line = {...bomLine('May'),plant:'LVF',unit:'m',materialColor:'AETF'};
++    const data = dataWith([line,{...line,operation:'Gò',materialColor:secondColour}]);
++    data.productionOrders = [{...ORDER,stageQuantities:{LVF_SEW:sew,LVF_GO:go}}];
++    const result = calculateInventorySnapshot(data,'LVF',{mode:'planned',lvfStage:'both'});
++    assert.equal(totalQty(result.rows),expected);
++    assert.equal(result.summary.length, expected === 140 ? 2 : expected === 0 ? 0 : 1);
++  });
++}
++
++for (const [description, stages, selection, category] of [
++  ['missing progress cannot prove completion', {}, 'both', 'UNKNOWN'],
++  ['missing second stage cannot prove completion', {LVF_SEW:100}, 'both', 'UNKNOWN'],
++  ['one open stage keeps combined PO unresolved', {LVF_SEW:100,LVF_GO:20}, 'both', 'UNKNOWN'],
++  ['two complete stages prove completion', {LVF_SEW:100,LVF_GO:100}, 'both', 'DONE'],
++  ['overreported stage requires review', {LVF_GO:110}, 'go', 'UNKNOWN'],
++  ['explicit zero is unfinished', {LVF_GO:0}, 'go', 'UNKNOWN'],
++  ['blank release uses planned base', {LVF_GO:100}, 'go', 'DONE'],
++]) {
++  test(description, () => {
++    const order = {...ORDER,productionQty:'',stageQuantities:stages};
++    const issues = [{warehouseId:'LVF',po:'PO1',issuedQty:1}];
++    const [row] = classifyWarehouseIssues(issues,{rows:[]},'LVF',{lvfStage:selection,productionOrders:[order]});
++    assert.equal(row.category,category);
++  });
++}

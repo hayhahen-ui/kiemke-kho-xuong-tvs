@@ -1,0 +1,116 @@
+
+> kiemke-kho-xuong@1.0.0 test
+> node --test
+
+✔ chemical exports do not mix warehouses even when other warehouse has no batch (217.9484ms)
+✔ manual command mapping cannot join another model or color (1.079775ms)
+✔ manual mapping overrides source command even when a norm exists for source (1.096388ms)
+✔ multi-plant material is not guessed from the order plant (1.669026ms)
+✔ missing, unknown or excessive stage quantities are not silently treated as zero (1.032938ms)
+✔ missing critical progress quantity fails import instead of becoming zero (98.036349ms)
+✔ conflicting product mappings fail import (52.565059ms)
+✔ unknown stage stays blank through production export and import (38.228547ms)
+✔ production report reads completed stages, not packing or duplicate WIP headers (53.768125ms)
+✔ example unfinished orders scale chemical LAF and factory LAF from 300 and 500 pairs (9.590114ms)
+✔ factory LVF uses Gò, not Chặt or May (0.90094ms)
+✔ explicit selection required; missing or excessive progress is reported (1.475036ms)
+✔ duplicate order rows cannot silently double stock (1.002684ms)
+✔ LVF chemical can be calculated for one explicit stage without mixing (1.161062ms)
+✔ issued workbook validates source and retains numeric zero (119.685053ms)
+✔ export contains metadata, per-material and per-order results and gaps (67.189552ms)
+✔ LVF combined view assigns each norm to its explicit stage and flags unknowns (11.535353ms)
+✔ counts preserve missing versus zero and show extra materials cautiously (2.281056ms)
+✔ chemical norm export and import preserve operation for LVF stage allocation (41.315284ms)
+✔ counts outside calculated BOM are not classified when no production orders are loaded (0.539935ms)
+✔ conflicting factory BOM operation is flagged, not calculated at wrong stage (0.348338ms)
+✔ BTP LAF takes priority over matrix, never silently adds or substitutes (0.386069ms)
+✔ DM_BTP_Size_LAF calculates LAF stock when wipQty or size plannedQty breakdown is provided (0.669518ms)
+✔ numeric material code formatting can be matched only uniquely (0.767532ms)
+✔ workshop count imports split by explicit warehouse, preserve zero and ignore missing (27.410425ms)
+✔ BOM for another warehouse is not treated as zero in selected warehouse (0.539818ms)
+✔ both LVF warehouses support May and Gò using the selected stage (0.53332ms)
+✔ factory LVF combined view only sums BOM lines allocated to their stage (0.912281ms)
+✔ normalizeMaterialNameKey matches equivalent ADIDAS and standard names without false collisions (1.872215ms)
+✔ mergeRowsByMaterialName leaves a merged row uncounted until every code is counted (Wave 1 BUG-2) (1.015441ms)
+✔ downstream Gò, Đóng thùng, Nhập kho never infer missing upstream Chặt/May counts (Wave 2 A1) (14.524935ms)
+✔ compareSnapshotCounts and mergeRowsByMaterialName include PO-matched issuedFromMain column (1.34061ms)
+✔ createSnapshotWorkbook adds GiaiThich sheet for orders with Nhập kho/Đóng thùng but missing Chặt/May/Gò (59.940633ms)
+✔ TongHop issued column counts only WIP POs; ThucLanh_SoVoi_LyThuyet splits the rest (61.04664ms)
+✔ same material code with different materialColor (e.g. AETF vs A0QM) stays split across summary and reconciliation (34.015383ms)
+✔ calculateInventorySnapshot uses per-order chemicalNorms for LAF and LVF (both mode) (1.558904ms)
+✔ reconcileWorkshopWip uses raw stage counts and confirmedWip overrides calculateInventorySnapshot (Wave 2 A1) (31.987945ms)
+✔ unpackRealDataBundle unpacks compactChemical tuples and calculates 4-warehouse snapshots (5.589931ms)
+✔ cloud keyFor distinguishes BOM warehouseId/operation/supplyRoute and supports counts and issues (2.022788ms)
+✔ TIEN-DO-SX-DONHANG source maps production order, released quantity, and each stage separately (734.453406ms)
+✔ progress import preserves rows with PO/SO and product keys when the command column is blank (42.464949ms)
+✔ the order mapping task imports a reviewed source-to-command crosswalk (43.683456ms)
+✔ DM-NPL-DH maps chemical quantities to the selected Hóa mẫu warehouse and scales by released quantity (37.824788ms)
+✔ a unique PO + model + color match resolves a blank command to the chemical command and calculates demand (1.202242ms)
+✔ multiple chemical commands for the same PO, model, and color stay unmapped until a manual crosswalk is entered (1.442289ms)
+✔ direct factory BOM routes by explicit plant and uses mapped operation quantity when supplied (1.477839ms)
+✔ the chemical source color code links named order colors to the coded factory BOM key (0.753553ms)
+✔ a standalone model-color mapping can cover orders without a chemical color code (25.628117ms)
+✔ manual product mapping takes precedence over an inferred color and the source color key (1.075229ms)
+✔ BOM import keeps separate material lines for different warehouse operations (17.841442ms)
+✔ a shared material without a selected warehouse is flagged instead of duplicated (0.601635ms)
+✔ application calculations compute BOM demand and inventory variance without workbook formulas (2.207145ms)
+✔ orders export and import preserve the three factory groups and never add a BTP sheet (437.404935ms)
+✔ WIP input is a separate task and round-trips by order and factory (18.314112ms)
+✔ material, normalized BOM, and BTP-size tasks round-trip their own columns (47.397371ms)
+✔ BOM import accepts a wide source matrix with more than five mã hàng-màu columns (15.383361ms)
+✔ inventory exports only source fields and imports the selected factory records (20.910103ms)
+✔ every exported task workbook contains values only and provides a blank template row (198.403141ms)
+✔ a BOM row on Chặt only gives 80 m, not the inferred 60 m (6.60313ms)
+✔ the same material on Chặt and on an empty May row still gives 80 m (no 180 m) (0.534877ms)
+✔ two recorded stages for one material are not added up: the deepest basis wins (0.368281ms)
+✔ a confirmed WIP remainder is counted once even with two BOM rows for the material (0.899227ms)
+✔ a merged row is "Chưa đếm đủ" until every code of the group has been counted (2.47132ms)
+✔ a fully counted merged row still adds up and compares (0.376104ms)
+✔ a PO still open in progress is never classified DONE, even without BOM lines (0.386923ms)
+✔ a PO with open progress and theoretical rows is WIP (0.157133ms)
+✔ variance under 1e-4 reads Đủ, 0,004 reads Dư, and the cell keeps three decimals (17.182247ms)
+✔ direct material colours (2.034053ms)
+✔ direct material units (0.459736ms)
+✔ identical direct variant (0.236503ms)
+✔ order BOM preserves material colour (0.452888ms)
+✔ order BOM preserves unit (0.106124ms)
+✔ order BOM removes completed duplicate (0.170829ms)
+✔ combined factory stages select deepest (0.98781ms)
+✔ combined factory completed stage wins (0.39913ms)
+✔ combined factory colours stay separate (0.335615ms)
+✔ missing progress cannot prove completion (0.224432ms)
+✔ missing second stage cannot prove completion (0.058793ms)
+✔ one open stage keeps combined PO unresolved (0.066606ms)
+✔ two complete stages prove completion (0.063578ms)
+✔ overreported stage requires review (0.064717ms)
+✔ explicit zero is unfinished (0.038397ms)
+✔ blank release uses planned base (0.039723ms)
+ℹ tests 83
+ℹ suites 0
+ℹ pass 83
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1831.685547
+
+> kiemke-kho-xuong@1.0.0 build
+> vite build
+
+vite v7.3.8 building client environment for production...
+transforming...
+✓ 1638 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                                      0.90 kB │ gzip:   0.53 kB
+dist/assets/index-neKNDOEx.css                      52.86 kB │ gzip:  11.52 kB
+dist/assets/_commonjs-dynamic-modules-TDtrdbi3.js    0.24 kB │ gzip:   0.19 kB
+dist/assets/jszip.min-0Hw3H5MM.js                   97.13 kB │ gzip:  30.04 kB
+dist/assets/index-DUMn8VL0.js                      453.00 kB │ gzip: 135.01 kB
+dist/assets/exceljs.min-Dkc9x6Do.js                936.82 kB │ gzip: 270.66 kB
+
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 9.02s

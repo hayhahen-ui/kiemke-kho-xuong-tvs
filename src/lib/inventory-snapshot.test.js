@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import ExcelJS from 'exceljs';
 import { calculateInventorySnapshot, readIssuedWorkbook, createSnapshotWorkbook, normalizeMaterialNameKey, mergeRowsByMaterialName, compareSnapshotCounts } from './inventory-snapshot.js';
+import { detectProgressAnomalies } from './model.js';
 const orders=[
   {orderNo:'ĐH09',model:'C',color:'1',plannedQty:600,productionQty:600,stageQuantities:{LAF_CUT:300,LVF_SEW:300,LVF_GO:100}},
   {orderNo:'ĐH10',model:'A',color:'2',plannedQty:600,productionQty:600,stageQuantities:{LAF_CUT:100,LVF_SEW:100,LVF_GO:0}},
@@ -160,7 +161,7 @@ test('normalizeMaterialNameKey matches equivalent ADIDAS and standard names with
  assert.equal(normalizeMaterialNameKey('CHẤT TRỢ XÚC TIẾN VÀ LÀM MỀM B75 NS'), normalizeMaterialNameKey('CHẤT XÚC TIẾN B75 NS ADIDAS'));
  assert.notEqual(normalizeMaterialNameKey('DẦU TCM LIQUID 1500'), normalizeMaterialNameKey('DẦU TCM LIQUID 220N ADIDAS'));
 });
-test('mergeRowsByMaterialName combines two material codes onto one row and recalculates totals',()=>{
+test('mergeRowsByMaterialName leaves a merged row uncounted until every code is counted (Wave 1 BUG-2)',()=>{
  const rows=[
   {materialCode:'003362',materialName:'CAO SU3L',unit:'KÍ',orderCount:2,quantity:5487.827,actual:null,variance:null,comparison:'Chưa đếm',details:[{orderNo:'DH01'},{orderNo:'DH02'}]},
   {materialCode:'009218',materialName:'Cao su [3L]  ADIDAS',unit:'KÍ',orderCount:1,quantity:0,actual:3010,variance:3010,comparison:'Đã đối chiếu',details:[{orderNo:'DH02'}]},
@@ -171,24 +172,34 @@ test('mergeRowsByMaterialName combines two material codes onto one row and recal
  assert.deepEqual(merged[0].materialCodes,['003362','009218']);
  assert.equal(merged[0].materialName,'CAO SU3L');
  assert.equal(merged[0].quantity,5487.827);
- assert.equal(merged[0].actual,3010);
- assert.ok(Math.abs(merged[0].variance - (3010 - 5487.827)) < 1e-6);
+ // Mã 003362 chưa đếm nên không được cộng dồn số đếm của mã 009218 vào làm tổng.
+ assert.equal(merged[0].actual,null);
+ assert.equal(merged[0].variance,null);
  assert.equal(merged[0].orderCount,2);
- assert.equal(merged[0].comparison,'Đã đối chiếu');
+ assert.equal(merged[0].comparison,'Chưa đếm đủ');
+ assert.deepEqual(merged[0].countedCodes,['009218']);
+ assert.deepEqual(merged[0].uncountedCodes,['003362']);
 });
-test('downstream Gò, Đóng thùng, Nhập kho propagate backward to missing upstream Chặt/May counts',()=>{
+test('downstream Gò, Đóng thùng, Nhập kho never infer missing upstream Chặt/May counts (Wave 2 A1)',()=>{
  const seqOrders=[
   {orderNo:'DH_PACKED',model:'C',color:'1',plannedQty:344,productionQty:344,stageQuantities:{LAF_CUT:0,LVF_SEW:0,LVF_GO:0,RECEIVED:344}},
   {orderNo:'DH_PARTIAL',model:'A',color:'2',plannedQty:516,productionQty:516,stageQuantities:{LAF_CUT:0,LVF_SEW:116,LVF_GO:509,RECEIVED:509}},
  ];
  const seqData={...data,productionOrders:seqOrders};
  const laf=calculateInventorySnapshot(seqData,'LAF',{mode:'planned'});
- assert.equal(laf.rows.length,1);
- assert.equal(laf.rows[0].orderNo,'DH_PARTIAL');
- assert.equal(laf.rows[0].done,509);
- assert.equal(laf.rows[0].basisQty,7);
+ // Số gốc giữ nguyên: Chặt = 0 ở cả hai đơn nên done = 0, basisQty = toàn bộ số đôi kế hoạch.
+ assert.equal(laf.rows.length,2);
+ const packed=laf.rows.find((r)=>r.orderNo==='DH_PACKED');
+ const partial=laf.rows.find((r)=>r.orderNo==='DH_PARTIAL');
+ assert.equal(packed.done,0);
+ assert.equal(packed.basisQty,344);
+ assert.equal(partial.done,0);
+ assert.equal(partial.basisQty,516);
  const chemLaf=calculateInventorySnapshot(seqData,'HOA_MAU_LAF',{mode:'planned'});
  assert.equal(chemLaf.summary.length,0);
+ // Hai đơn này phải xuất hiện trong danh sách bất thường thay vì bị suy diễn lặng.
+ const anomalies=detectProgressAnomalies(seqOrders);
+ assert.deepEqual(anomalies.map((r)=>r.orderNo),['DH_PACKED','DH_PARTIAL']);
 });
 test('compareSnapshotCounts and mergeRowsByMaterialName include PO-matched issuedFromMain column',()=>{
  const res={hasSource:true,orderCount:1,unmapped:[],rows:[{orderNo:'DH1',purchaseOrder:'PO-999',model:'C',color:'1',materialCode:'003362',materialName:'CAO SU3L',unit:'KÍ',quantity:100}],summary:[{materialCode:'003362',materialName:'CAO SU3L',unit:'KÍ',orderCount:1,quantity:100,details:[{orderNo:'DH1'}]}]};
@@ -204,8 +215,12 @@ test('compareSnapshotCounts and mergeRowsByMaterialName include PO-matched issue
  assert.equal(merged[0].materialCode,'003362 / 009218');
  assert.equal(merged[0].quantity,100);
  assert.equal(merged[0].issuedFromMain,90);
- assert.equal(merged[0].actual,80);
- assert.equal(merged[0].variance,-20);
+ // Mã 003362 chưa có số đếm nên dòng gộp không được lấy số đếm 80 của mã 009218 làm tổng.
+ assert.equal(merged[0].actual,null);
+ assert.equal(merged[0].variance,null);
+ assert.equal(merged[0].comparison,'Chưa đếm đủ');
+ assert.deepEqual(merged[0].countedCodes,['009218']);
+ assert.deepEqual(merged[0].uncountedCodes,['003362']);
 });
 test('createSnapshotWorkbook adds GiaiThich sheet for orders with Nhập kho/Đóng thùng but missing Chặt/May/Gò',async()=>{
  const calc=calculateInventorySnapshot(data,'LAF',{mode:'planned'});
@@ -227,7 +242,7 @@ test('TongHop issued column counts only WIP POs; ThucLanh_SoVoi_LyThuyet splits 
  const res={hasSource:true,orderCount:1,unmapped:[],stage:'Chặt',
   rows:[{orderNo:'DH1',purchaseOrder:'PO-WIP',model:'C',color:'1',basisQty:10,materialCode:'003362',materialName:'CAO SU3L',unit:'KÍ',quantity:100}],
   summary:[{materialCode:'003362',materialName:'CAO SU3L',unit:'KÍ',orderCount:1,quantity:100,details:[{orderNo:'DH1'}]}]};
- const prod=[{orderNo:'DH1',purchaseOrder:'PO-WIP'},{orderNo:'DH2',purchaseOrder:'PO-DONE'}];
+ const prod=[{orderNo:'DH1',purchaseOrder:'PO-WIP'},{orderNo:'DH2',purchaseOrder:'PO-DONE',plannedQty:100,stageQuantities:{LAF_CUT:100}}];
  const issues=[
   {warehouseId:'HOA_MAU_LAF',po:'PO-WIP',materialCode:'003362',materialName:'CAO SU3L',unit:'KÍ',issuedQty:60},
   {warehouseId:'HOA_MAU_LAF',po:'PO-DONE',materialCode:'003362',materialName:'CAO SU3L',unit:'KÍ',issuedQty:500},
@@ -308,7 +323,7 @@ test('calculateInventorySnapshot uses per-order chemicalNorms for LAF and LVF (b
  assert.equal(goRow.basisQty,90);
  assert.equal(goRow.quantity,45);
 });
-test('reconcileWorkshopWip detects mismatches and confirmedWip overrides calculateInventorySnapshot',async()=>{
+test('reconcileWorkshopWip uses raw stage counts and confirmedWip overrides calculateInventorySnapshot (Wave 2 A1)',async()=>{
  const { reconcileWorkshopWip, createWipReconcileWorkbook } = await import('./wip-reconcile.js');
  const prod=[
   {orderNo:'ADIDA2611-0101',purchaseOrder:'PO1',model:'NVQ89',color:'LC1783',plannedQty:578,stageQuantities:{LAF_CUT:578,LVF_SEW:513,LVF_GO:513,PACKED:0,RECEIVED:0}},
@@ -323,7 +338,9 @@ test('reconcileWorkshopWip detects mismatches and confirmedWip overrides calcula
  const lafDiff=rec.rows.find(r=>r.plant==='LAF'&&r.orderNo==='ADIDA1120-0074');
  assert.equal(lvfMatch.status,'Khớp');
  assert.equal(lafDiff.status,'Xưởng báo cao hơn hệ thống');
- assert.equal(lafDiff.diff,324);
+ // Không suy diễn: WIP hệ thống LAF = 681 − Chặt 100 = 581, xưởng báo 681 → diff 100.
+ assert.equal(lafDiff.systemWip,581);
+ assert.equal(lafDiff.diff,100);
  const xl=await createWipReconcileWorkbook(rec,{confirmedActive:true});
  const wb=new ExcelJS.Workbook(); await wb.xlsx.load(xl);
  assert.deepEqual(wb.worksheets.map(s=>s.name),['TongHop_DoiChieu','ChiTiet_SaiLech','ToanBo_DoiChieu']);

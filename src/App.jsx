@@ -5,7 +5,7 @@ import {
   Gauge, GitBranch, Layers3, LogOut, Menu, Moon, Package, Plus, RefreshCw, Search, Settings2,
   ShieldCheck, Sun, Upload, X,
 } from 'lucide-react';
-import { PLANTS, WAREHOUSES, getInventoryRows, getPlantName, getPlantSummary, getTheoreticalRequirements, getWarehouseName, summarizeTheoreticalRequirements, inventoryKey, mergeWipProgress, money, orderKey, productKey, productMappingKey, resolveEffectiveStageQuantities, resolveOrderCommand, statusTone } from './lib/model.js';
+import { PLANTS, WAREHOUSES, VARIANCE_TOLERANCE, detectProgressAnomalies, formatVariance, getInventoryRows, getPlantName, getPlantSummary, getTheoreticalRequirements, getWarehouseName, summarizeTheoreticalRequirements, inventoryKey, mergeWipProgress, money, orderKey, productKey, productMappingKey, resolveEffectiveStageQuantities, resolveOrderCommand, statusTone } from './lib/model.js';
 import { createTaskWorkbook, importTaskWorkbook, taskFilename } from './lib/task-workbooks.js';
 import { loadLocalState, saveLocalState } from './lib/local-db.js';
 import { supabase, cloudMode } from './lib/supabase.js';
@@ -792,7 +792,7 @@ function Dashboard({ data, setPage, onOpenWarehouse }) {
       const cmp = compareSnapshotCounts(snap, countRows, spec.id, { materialIssues, lvfStage: spec.lvfStage, productionOrders: data.productionOrders || [] });
       const merged = mergeRowsByMaterialName(cmp);
       const counted = merged.filter((r) => r.actual !== null && r.actual !== undefined).length;
-      const withVariance = merged.filter((r) => r.variance !== null && r.variance !== undefined && Math.abs(r.variance) > 0.0001);
+      const withVariance = merged.filter((r) => r.variance !== null && r.variance !== undefined && Math.abs(r.variance) > VARIANCE_TOLERANCE);
       const coveragePct = merged.length ? Math.round((counted / merged.length) * 100) : 0;
       const byUnit = new Map();
       for (const r of merged) {
@@ -833,7 +833,7 @@ function Dashboard({ data, setPage, onOpenWarehouse }) {
   }, [orders]);
 
   const issueBreakdown = useMemo(() => {
-    const counts = { WIP: 0, DONE: 0, NOT_IN_PROGRESS: 0, NO_PO: 0 };
+    const counts = { WIP: 0, DONE: 0, UNKNOWN: 0, NOT_IN_PROGRESS: 0, NO_PO: 0 };
     for (const wh of warehouseSnapshots) {
       for (const row of classifyWarehouseIssues(materialIssues, wh.snap, wh.id, { lvfStage: wh.lvfStage, productionOrders: data.productionOrders || [] })) {
         counts[row.category] += row.issuedQty;
@@ -957,11 +957,12 @@ function Dashboard({ data, setPage, onOpenWarehouse }) {
               ]}
             />
             <ExecDonutChart
-              centerValue={money(issueBreakdown.WIP + issueBreakdown.DONE + issueBreakdown.NO_PO, 0)}
+              centerValue={money(issueBreakdown.WIP + issueBreakdown.DONE + issueBreakdown.UNKNOWN + issueBreakdown.NO_PO, 0)}
               centerLabel="Tổng xuất"
               segments={[
                 { label: 'Chỉ lệnh dở dang (TongHop)', value: Math.round(issueBreakdown.WIP), color: '#0ea5e9' },
                 { label: 'Đơn đã hoàn tất / Nhập kho', value: Math.round(issueBreakdown.DONE), color: '#8b5cf6' },
+                { label: 'Chưa xác định (thiếu BOM/định mức)', value: Math.round(issueBreakdown.UNKNOWN), color: '#f59e0b' },
                 { label: 'Xuất chung không gắn PO', value: Math.round(issueBreakdown.NO_PO), color: '#f43f5e' },
               ]}
             />
@@ -1130,7 +1131,7 @@ function OrdersPage({ data, onAdd, onProgress }) {
 
 function MetricInline({ label, value }) { return <div><span>{label}</span><strong>{value}</strong></div>; }
 
-function NumberInput({ value, onSave, className, placeholder = '', min = '0' }) {
+function NumberInput({ value, onSave, className, placeholder = '', min = '0', disabled = false, title }) {
   const [draft, setDraft] = useState(value ?? '');
   useEffect(() => setDraft(value ?? ''), [value]);
   return <input
@@ -1138,6 +1139,8 @@ function NumberInput({ value, onSave, className, placeholder = '', min = '0' }) 
     type="number"
     min={min}
     placeholder={placeholder}
+    title={title}
+    disabled={disabled}
     value={draft}
     onChange={(event) => setDraft(event.target.value)}
     onBlur={() => { if (String(draft) !== String(value ?? '')) onSave(draft); }}
@@ -1169,7 +1172,7 @@ function InventoryPage({ data, rows, selectedPlant, setPlant, onUpdate }) {
     <div className="plant-tabs">{PLANTS.map((plant) => <button key={plant.id} className={selectedPlant === plant.id ? 'active' : ''} onClick={() => setPlant(plant.id)}><span className={`plant-dot ${plant.color}`} />{plant.name}<b>{data.materials.filter((material) => material.plants?.includes(plant.id)).length}</b></button>)}</div>
     <div className="metric-strip inventory-metrics"><MetricInline label="Mã danh mục" value={money(summary.count)} /><MetricInline label="Có phát sinh" value={money(summary.active)} /><MetricInline label="Đã kiểm kê" value={money(summary.enough + summary.surplus + summary.shortage)} /><MetricInline label="Dòng thiếu" value={money(summary.shortage)} /><MetricInline label="Dòng dư" value={money(summary.surplus)} /></div>
     <section className="panel table-panel page-table-panel"><div className="table-toolbar"><div className="search-input"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Tìm mã hoặc tên vật tư..." /></div><div className="toolbar-right"><select className="select-compact" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}><option>Tất cả</option><option>Đủ</option><option>Dư</option><option>Thiếu</option><option>Chưa kiểm kê</option><option>Chưa phát sinh</option></select><button className="icon-button"><Filter size={17} /></button></div></div>
-      {filtered.length ? <div className="table-scroll"><table className="inventory-table"><thead><tr><th>STT</th><th>MÃ VẬT TƯ / TÊN VẬT TƯ</th><th>PHẠM VI</th><th>ĐVT</th><th className="numeric">NHU CẦU BOM</th><th className="numeric">LĨNH VỀ</th><th className="numeric">SX WIP</th><th className="numeric">TỒN LÝ THUYẾT</th><th className="numeric">KIỂM KÊ THỰC TẾ</th><th className="numeric">CHÊNH LỆCH</th><th>TRẠNG THÁI</th></tr></thead><tbody>{filtered.map((row) => <tr key={`${row.plant}|${row.catalogNo}`}><td className="muted-cell">{row.catalogNo}</td><td><strong>{row.materialCode}</strong><small>{row.name}</small></td><td>{row.colorScope || '—'}</td><td>{row.unit || '—'}</td><td className="numeric">{money(Math.max(0, row.plannedNeed - row.wipNeed), 2)}</td><td className="numeric"><NumberInput className="cell-input numeric-input" value={row.received} onSave={(value) => onUpdate(row, 'received', value)} /></td><td className="numeric">{money(row.wipNeed, 2)}</td><td className="numeric strong-cell">{money(row.theoretical, 2)}</td><td className="numeric"><NumberInput className="cell-input numeric-input count-input" placeholder="Nhập số đếm" value={row.actual ?? ''} onSave={(value) => onUpdate(row, 'actual', value)} /></td><td className={`numeric ${row.variance < 0 ? 'text-danger' : row.variance > 0 ? 'text-warning' : ''}`}>{row.variance === null ? '—' : money(row.variance, 2)}</td><td><StatusBadge status={row.status} /></td></tr>)}</tbody></table></div> : <EmptyState title="Chưa có vật tư cho khu vực này" text="Nhập danh mục từ file thống kê kho để tự chia mã theo nhà máy." action="Nhập Excel" onAction={() => window.dispatchEvent(new CustomEvent('open-import'))} />}
+      {filtered.length ? <div className="table-scroll"><table className="inventory-table"><thead><tr><th>STT</th><th>MÃ VẬT TƯ / TÊN VẬT TƯ</th><th>PHẠM VI</th><th>ĐVT</th><th className="numeric">NHU CẦU BOM</th><th className="numeric">LĨNH VỀ</th><th className="numeric">SX WIP</th><th className="numeric">TỒN LÝ THUYẾT</th><th className="numeric">KIỂM KÊ THỰC TẾ</th><th className="numeric">CHÊNH LỆCH</th><th>TRẠNG THÁI</th></tr></thead><tbody>{filtered.map((row) => <tr key={`${row.plant}|${row.catalogNo}`}><td className="muted-cell">{row.catalogNo}</td><td><strong>{row.materialCode}</strong><small>{row.name}</small></td><td>{row.colorScope || '—'}</td><td>{row.unit || '—'}</td><td className="numeric">{money(Math.max(0, row.plannedNeed - row.wipNeed), 2)}</td><td className="numeric"><NumberInput className="cell-input numeric-input" value={row.received} onSave={(value) => onUpdate(row, 'received', value)} /></td><td className="numeric">{money(row.wipNeed, 2)}</td><td className="numeric strong-cell">{money(row.theoretical, 2)}</td><td className="numeric"><NumberInput className="cell-input numeric-input count-input" placeholder="Nhập số đếm" value={row.actual ?? ''} onSave={(value) => onUpdate(row, 'actual', value)} /></td><td className={`numeric ${row.variance < -VARIANCE_TOLERANCE ? 'text-danger' : row.variance > VARIANCE_TOLERANCE ? 'text-warning' : ''}`}>{row.variance === null ? '—' : formatVariance(row.variance)}</td><td><StatusBadge status={row.status} /></td></tr>)}</tbody></table></div> : <EmptyState title="Chưa có vật tư cho khu vực này" text="Nhập danh mục từ file thống kê kho để tự chia mã theo nhà máy." action="Nhập Excel" onAction={() => window.dispatchEvent(new CustomEvent('open-import'))} />}
       <div className="table-footnote"><span>Tồn lý thuyết = Lĩnh về − Sản xuất quy đổi WIP</span><span>{money(filtered.length)} / {money(rows.length)} mã</span></div>
     </section>
   </>;
@@ -1197,6 +1200,7 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
   const issueFile = data.importMeta?.['material-issues']?.sourceFile || (materialIssues.length ? 'chi tiet vat tu thuc xuat theo so po.xlsx' : '');
 
   const labels = {issued:'Số đôi đã lĩnh theo file', released:'SL phát lệnh (cột T) — giả định đã lĩnh', planned:'SL đơn hàng (cột S) trong TIEN-DO-SX-DONHANG'};
+  const progressAnomalies = useMemo(() => detectProgressAnomalies(data.productionOrders || []), [data.productionOrders]);
   const calc = useMemo(() => mode === 'issued' && !issuedRows.length ? {ready:false,rows:[],summary:[],unmapped:[],hasSource:false} : calculateInventorySnapshot(data, selectedWarehouse, {mode,lvfStage,issuedRows}), [data,selectedWarehouse,mode,lvfStage,issuedRows]);
   const comparison = useMemo(() => (countRows.length || materialIssues.length) ? compareSnapshotCounts(calc, countRows, selectedWarehouse, { materialIssues, lvfStage, productionOrders: data.productionOrders || [] }) : null, [calc,countRows,selectedWarehouse,materialIssues,lvfStage,data.productionOrders]);
   const displaySummary = useMemo(() => {
@@ -1208,7 +1212,7 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
     if (!matchText) return false;
     if (countFilter === 'Đã kiểm đếm') return r.actual !== null && r.actual !== undefined;
     if (countFilter === 'Chưa đếm') return r.actual === null || r.actual === undefined;
-    if (countFilter === 'Có chênh lệch') return r.variance !== null && r.variance !== undefined && Math.abs(r.variance) > 0.0001;
+    if (countFilter === 'Có chênh lệch') return r.variance !== null && r.variance !== undefined && Math.abs(r.variance) > VARIANCE_TOLERANCE;
     return true;
   });
   const unmappedRows = useMemo(() => (calc.unmapped || []).filter(r => `${r.productionOrder || r.orderNo || ''} ${r.model || ''} ${r.color || ''} ${r.materialCode || ''} ${r.reason || ''}`.toLowerCase().includes(query.toLowerCase())), [calc.unmapped, query]);
@@ -1220,6 +1224,12 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
   const importMaterialIssues = async (file) => { try { const result=await readMaterialIssueWorkbook(file); if (onSaveMaterialIssues) await onSaveMaterialIssues(result.rows, file.name); setError(''); } catch(e) { setError(e.message || 'Không đọc được file thực xuất kho tổng.'); } };
   const importBomDemand = async (file) => { try { const result=await readBomDemandWorkbook(file, { workshopCounts: data.workshopCounts?.rows || [], materialIssues, materials: data.materials || [] }); if (onSaveBomDemand) await onSaveBomDemand(result.rows, file.name); setError(''); } catch(e) { setError(e.message || 'Không đọc được file DM nhu cầu theo BOM.'); } };
   const updateManualCount = async (row, rawValue) => {
+    // A merged row stands for several material codes; writing one number would store it
+    // on the first code and delete the counts of the others. Split the row first.
+    if ((row.materialCodes || []).length > 1) {
+      setError(`Dòng "${row.materialCode}" gộp ${row.materialCodes.length} mã — bấm "Tách theo mã" rồi nhập số đếm cho từng mã.`);
+      return;
+    }
     const trimmed = String(rawValue ?? '').trim();
     const numericVal = trimmed === '' ? null : Number(trimmed.replace(',', '.'));
     if (numericVal !== null && (!Number.isFinite(numericVal) || numericVal < 0)) return;
@@ -1263,6 +1273,8 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
       </div>
     </div></section>
     {countNotes && <div className="mapping-warning"><CircleAlert size={16}/><span><strong>Số đếm theo mốc trong workbook — không mặc định trùng mốc tiến độ:</strong> {Object.entries(countNotes.dates).map(([k,v])=>`${k}: ${v}`).join(' · ')}. {countNotes.warnings.length} dòng kiểm đếm không ghép được hoặc không có kết quả công thức; cần kiểm tra nguồn. Đối chiếu chỉ tạm tính khi mốc không đồng nhất.{countNotes.warnings.length > 0 && <details><summary>Xem các dòng đã bỏ qua</summary><ul>{countNotes.warnings.map((w,i)=><li key={i}>{w}</li>)}</ul></details>}</span></div>}
+    <p className="helper-label">Tính theo số gốc đã nhập; không suy diễn công đoạn trước từ công đoạn sau.</p>
+    {progressAnomalies.length > 0 && <div className="mapping-warning progress-anomalies"><CircleAlert size={16}/><span><strong>{money(progressAnomalies.length)} đơn có tiến độ chưa khớp công đoạn.</strong> Số ghi nhận được giữ nguyên (hệ thống không tự nâng số Chặt/May/Gò), nên tồn lý thuyết bên dưới có thể cao hơn thực tế đã sản xuất.<details><summary>Xem {money(Math.min(progressAnomalies.length, 5))} đơn đầu tiên</summary><ul>{progressAnomalies.slice(0, 5).map((a) => <li key={`${a.orderNo}|${a.purchaseOrder}|${a.model}|${a.color}`}>{a.orderNo || a.purchaseOrder} · {a.model} {a.color}: {a.message}</li>)}{progressAnomalies.length > 5 && <li>… và {money(progressAnomalies.length - 5)} đơn khác (xem tab GiaiThich trong file Excel)</li>}</ul></details></span></div>}
     {error && <div className="mapping-warning"><CircleAlert size={16}/>{error}</div>}
     {!mode && <div className="mapping-warning"><CircleAlert size={16}/>Chọn cơ sở số đôi để tính; số đơn và số phát lệnh chỉ thay số đã lĩnh khi bạn chấp nhận giả định tương ứng.</div>}
     {selectedWarehouse === 'HOA_MAU_LVF' && !lvfStage && <div className="mapping-warning"><CircleAlert size={16}/>Chọn May hoặc Gò cho lần tính này. Không cộng hai công đoạn trên cùng định mức khi chưa có phân bổ, để tránh tính trùng.</div>}
@@ -1295,7 +1307,7 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
         </div>
       </div>
       {snapshotTab === 'summary' ? (
-        calc.ready && (mode !== 'issued' || issuedRows.length) && rows.length ? <div className="table-scroll"><table><thead><tr><th>MÃ VẬT TƯ / TÊN</th><th>CODE MÀU</th><th>ĐVT</th><th className="numeric">SỐ CHỈ LỆNH</th><th className="numeric">TỒN THEO ĐỊNH MỨC</th>{comparison && <><th className="numeric">ĐÃ LÃNH KHO TỔNG (CL DỞ DANG)</th><th className="numeric">THỰC ĐẾM HIỆN TRƯỜNG</th><th className="numeric">CHÊNH LỆCH</th><th>ĐỐI CHIẾU</th></>}<th>CHI TIẾT</th></tr></thead><tbody>{rows.map(r=><tr key={`${r.materialCode}|${r.materialColor || ''}|${r.unit}`}><td><strong>{r.materialCode}</strong>{r.materialCodes?.length > 1 && <span className="pill-badge" style={{marginLeft:6,fontSize:11,padding:'1px 6px',borderRadius:999,background:'var(--accent-soft, #e0f2fe)',color:'var(--accent, #0369a1)'}}>Gộp {r.materialCodes.length} mã</span>}<small>{r.materialName}</small></td><td>{r.materialColor || '—'}</td><td>{r.unit}</td><td className="numeric">{money(r.orderCount)}</td><td className="numeric strong-cell">{r.quantity == null ? '—' : money(r.quantity,3)}</td>{comparison && <><td className="numeric">{r.issuedFromMain == null ? '—' : money(r.issuedFromMain,3)}</td><td className="numeric"><NumberInput className="cell-input numeric-input count-input" placeholder="Nhập tay" value={r.actual ?? ''} onSave={(val)=>updateManualCount(r,val)} /></td><td className={`numeric ${(r.variance || 0) < 0 ? 'text-danger' : (r.variance || 0) > 0 ? 'text-warning' : ''}`}>{r.variance == null ? '—' : money(r.variance,3)}</td><td>{r.comparison}</td></>}<td>{r.details.length ? <button className="text-button" onClick={()=>setSelected(r)}>Theo đơn →</button> : '—'}</td></tr>)}</tbody></table></div> : <EmptyInline text={calc.hasSource ? 'Chưa có dòng kết quả phù hợp. Kiểm tra cơ sở, tiến độ, định mức và dòng cần rà soát.' : 'Chưa có nguồn định mức cho kho này. Kiểm tra tab ChuaGhep hoặc nạp định mức trong Tác vụ nhập liệu.'}/>
+        calc.ready && (mode !== 'issued' || issuedRows.length) && rows.length ? <div className="table-scroll"><table><thead><tr><th>MÃ VẬT TƯ / TÊN</th><th>CODE MÀU</th><th>ĐVT</th><th className="numeric">SỐ CHỈ LỆNH</th><th className="numeric">TỒN THEO ĐỊNH MỨC</th>{comparison && <><th className="numeric">ĐÃ LÃNH KHO TỔNG (CL DỞ DANG)</th><th className="numeric">THỰC ĐẾM HIỆN TRƯỜNG</th><th className="numeric">CHÊNH LỆCH</th><th>ĐỐI CHIẾU</th></>}<th>CHI TIẾT</th></tr></thead><tbody>{rows.map(r=><tr key={`${r.materialCode}|${r.materialColor || ''}|${r.unit}`}><td><strong>{r.materialCode}</strong>{r.materialCodes?.length > 1 && <span className="pill-badge" style={{marginLeft:6,fontSize:11,padding:'1px 6px',borderRadius:999,background:'var(--accent-soft, #e0f2fe)',color:'var(--accent, #0369a1)'}}>Gộp {r.materialCodes.length} mã</span>}<small>{r.materialName}</small></td><td>{r.materialColor || '—'}</td><td>{r.unit}</td><td className="numeric">{money(r.orderCount)}</td><td className="numeric strong-cell">{r.quantity == null ? '—' : money(r.quantity,3)}</td>{comparison && <><td className="numeric">{r.issuedFromMain == null ? '—' : money(r.issuedFromMain,3)}</td><td className="numeric"><NumberInput className="cell-input numeric-input count-input" placeholder={r.materialCodes?.length > 1 ? 'Tách theo mã' : 'Nhập tay'} title={r.materialCodes?.length > 1 ? `Dòng gộp ${r.materialCodes.length} mã (${r.materialCodes.join(' / ')}). Bấm "Tách theo mã" để nhập số đếm từng mã.` : ''} disabled={r.materialCodes?.length > 1} value={r.actual ?? ''} onSave={(val)=>updateManualCount(r,val)} /></td><td className={`numeric ${r.variance < -VARIANCE_TOLERANCE ? 'text-danger' : r.variance > VARIANCE_TOLERANCE ? 'text-warning' : ''}`}>{r.variance == null ? '—' : formatVariance(r.variance)}</td><td>{r.comparison}</td></>}<td>{r.details.length ? <button className="text-button" onClick={()=>setSelected(r)}>Theo đơn →</button> : '—'}</td></tr>)}</tbody></table></div> : <EmptyInline text={calc.hasSource ? 'Chưa có dòng kết quả phù hợp. Kiểm tra cơ sở, tiến độ, định mức và dòng cần rà soát.' : 'Chưa có nguồn định mức cho kho này. Kiểm tra tab ChuaGhep hoặc nạp định mức trong Tác vụ nhập liệu.'}/>
       ) : (
         unmappedRows.length ? <div className="table-scroll"><table><thead><tr><th>CHỈ LỆNH</th><th>MÃ HÀNG</th><th>MÀU</th><th>MÃ VẬT TƯ</th><th>LÝ DO CẦN RÀ SOÁT</th></tr></thead><tbody>{unmappedRows.slice(0, 500).map((r, i) => <tr key={i}><td><strong>{r.productionOrder || r.orderNo || '—'}</strong></td><td>{r.model || '—'}</td><td>{r.color || '—'}</td><td>{r.materialCode || '—'}</td><td>{r.reason || '—'}</td></tr>)}</tbody></table>{unmappedRows.length > 500 && <div className="table-footnote"><span>Đang hiển thị 500 / {money(unmappedRows.length)} dòng. Xuất Excel để xem toàn bộ.</span></div>}</div> : <EmptyInline text="Không có dòng nào cần rà soát cho kho này." />
       )}
@@ -1315,6 +1327,7 @@ function RequirementsPage({ data, selectedWarehouse, setWarehouse, onExport, onI
   const importTask = selected?.kind === 'chemical' ? `chemical-norms:${selectedWarehouse}` : 'bom';
   const importInfo = data.importMeta?.[importTask];
   const orderCount = new Set(searchable.map((row) => row.orderNo)).size;
+  const progressAnomalies = useMemo(() => detectProgressAnomalies(data.productionOrders || []), [data.productionOrders]);
   const missingSource = !current.hasSource;
   return <>
     <div className="page-heading"><div><div className="eyebrow">BẢNG NHU CẦU <span>•</span> DỮ LIỆU ĐÃ CHUẨN HÓA THEO KHO</div><h1>Nhu cầu vật tư lý thuyết</h1><p>Nhu cầu hóa chất lấy theo định mức chi tiết từng chỉ lệnh; vật tư trực tiếp lấy theo BOM và kho nhận đã khai báo.</p></div><button className="button button-secondary" onClick={() => onExport(`requirements:${selectedWarehouse}`)}><ArrowDownToLine size={16} /> Xuất chi tiết</button></div>
@@ -1327,6 +1340,8 @@ function RequirementsPage({ data, selectedWarehouse, setWarehouse, onExport, onI
     <div className="task-guidance"><FileSpreadsheet size={18} /><span><strong>Đây là nhu cầu, không phải tồn kho lý thuyết.</strong> Chưa trừ tồn hiện có hay cấp phát. Cơ sở tính: định mức hóa chất / đôi = Số lượng hóa chất ÷ SL đơn hàng nguồn; nhu cầu theo lệnh = định mức / đôi × SL lệnh SX. Với BOM trực tiếp có công đoạn, nhu cầu còn lại = định mức × max(0, SL lệnh SX − SL đã qua công đoạn).</span></div>
     <div className="metric-strip inventory-metrics"><MetricInline label="MÃ VẬT TƯ CÓ NHU CẦU" value={money(summaries.length)} /><MetricInline label="CHỈ LỆNH CÓ NHU CẦU" value={money(orderCount)} /><MetricInline label="DÒNG ĐỊNH MỨC ĐÃ GHÉP" value={money(searchable.length)} /><MetricInline label="DÒNG CHƯA GHÉP / THIẾU KHO" value={money(current.unmapped.length)} /><MetricInline label="NGUỒN" value={current.hasSource ? 'Đã nạp' : 'Chưa có'} /></div>
     {current.unmapped.length > 0 && <div className="mapping-warning"><CircleAlert size={16} /><span><strong>{money(current.unmapped.length)} dòng cần xử lý mapping.</strong> Vật tư đa nhà máy phải có kho nhận cụ thể; dòng định mức cũng cần khớp đúng chỉ lệnh, mã hàng và màu. Xuất file chi tiết để rà soát.</span></div>}
+    <p className="helper-label">Tính theo số gốc đã nhập; không suy diễn công đoạn trước từ công đoạn sau.</p>
+    {progressAnomalies.length > 0 && <div className="mapping-warning progress-anomalies"><CircleAlert size={16} /><span><strong>{money(progressAnomalies.length)} đơn có tiến độ chưa khớp công đoạn.</strong> Số ghi nhận được giữ nguyên, hệ thống không tự nâng, nên nhu cầu bên dưới có thể cao hơn thực tế đã sản xuất.<details><summary>Xem {money(Math.min(progressAnomalies.length, 5))} đơn đầu tiên</summary><ul>{progressAnomalies.slice(0, 5).map((a) => <li key={`${a.orderNo}|${a.purchaseOrder}|${a.model}|${a.color}`}>{a.orderNo || a.purchaseOrder} · {a.model} {a.color}: {a.message}</li>)}{progressAnomalies.length > 5 && <li>… và {money(progressAnomalies.length - 5)} đơn khác (xem tab GiaiThich trong file Excel)</li>}</ul></details></span></div>}
     <section className="panel table-panel page-table-panel"><div className="table-toolbar"><div className="search-input"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Tìm mã vật tư, công đoạn, chỉ lệnh..." /></div><div className="toolbar-right"><span className="helper-label">{selected?.name}</span></div></div>
       {missingSource ? <div className="requirements-empty"><div className="empty-icon"><Boxes size={20} /></div><strong>Chưa có nguồn định mức cho {selected?.name}</strong><span>{selected?.kind === 'chemical' ? 'Nguồn DM Hóa mẫu của khu vực này chưa được nhập. Hệ thống để trống kết quả, không lấy định mức của LAF thay thế.' : 'Chưa có BOM trực tiếp hoặc chưa khai báo kho nhận LAF/LVF trong danh mục.'}</span><label className="button button-primary button-small upload-control"><Upload size={14} />{busyTask === importTask ? 'Đang nhập...' : selected?.kind === 'chemical' ? 'Import định mức Hóa mẫu' : 'Import BOM trực tiếp'}<input type="file" accept=".xlsx,.xlsm" disabled={Boolean(busyTask)} onChange={(event) => { const file = event.target.files?.[0]; if (file) onImport(importTask, file); event.target.value = ''; }} /></label></div>
         : summaries.length ? <div className="table-scroll"><table className="requirements-table"><thead><tr><th>CÔNG ĐOẠN / CỤM</th><th>MÃ VẬT TƯ / TÊN</th><th className="numeric">SỐ CHỈ LỆNH</th><th className="numeric">NHU CẦU LÝ THUYẾT</th><th>ĐVT</th><th>CHI TIẾT</th></tr></thead><tbody>{summaries.map((row, index) => <tr key={`${row.materialCode}|${row.component}|${index}`}><td>{row.component || '—'}</td><td><strong>{row.materialCode}</strong><small>{row.materialName}</small></td><td className="numeric">{money(row.orderCount)}</td><td className="numeric strong-cell">{money(row.quantity, 3)}</td><td>{row.unit || '—'}</td><td><button className="text-button" onClick={() => setSelectedMaterial(row)}>Theo đơn hàng →</button></td></tr>)}</tbody></table></div>
