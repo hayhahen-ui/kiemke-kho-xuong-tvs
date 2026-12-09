@@ -1,4 +1,4 @@
-import { getTheoreticalRequirements, normalizeJoinKey, resolveEffectiveStageQuantities, resolveOrderCommand, WAREHOUSES } from './model.js';
+import { deduplicateBomRows, productionOrderQuantity, detectProgressAnomalies, getTheoreticalRequirements, normalizeJoinKey, resolveEffectiveStageQuantities, resolveOrderCommand, validStageNum, WAREHOUSES } from './model.js';
 
 const norm = normalizeJoinKey;
 const active = (rows, meta, task) => meta?.[task]?.batchId ? (rows || []).filter((r) => r.batchId === meta[task].batchId) : (rows || []);
@@ -16,7 +16,7 @@ export function snapshotStage(warehouseId, lvfStage) {
 
 // Snapshot estimates NPL remaining for unfinished orders, not ledger stock. The basis
 // choice is explicit; order quantity is the requested basis, not evidence of physical issue.
-export function calculateInventorySnapshot(data, warehouseId, { mode, issuedRows = [], lvfStage = '' } = {}) {
+export function calculateInventorySnapshot(data, warehouseId, { mode, issuedRows = [], lvfStage = '', includeCompleted = false } = {}) {
   if ((warehouseId === 'HOA_MAU_LVF' || warehouseId === 'LVF') && lvfStage === 'both') {
     const chemical = warehouseId === 'HOA_MAU_LVF';
     const materials = new Map((data.materials || []).map(m => [String(m.catalogNo),m]));
@@ -33,12 +33,12 @@ export function calculateInventorySnapshot(data, warehouseId, { mode, issuedRows
       const subset = chemical
         ? {...data,chemicalNorms:(data.chemicalNorms||[]).filter(r=>r.warehouseId!=='HOA_MAU_LVF' || classify(r)===which)}
         : {...data,chemicalNorms:(data.chemicalNorms||[]).filter(r=>r.warehouseId!=='LVF' || classify(r)===which),bom:(data.bom||[]).filter(r=>target(r)!=='LVF' || classify(r)===which)};
-      return calculateInventorySnapshot(subset,warehouseId,{mode,issuedRows,lvfStage:which});
+      return calculateInventorySnapshot(subset,warehouseId,{mode,issuedRows,lvfStage:which,includeCompleted:!chemical});
     };
     const may=make('may'), go=make('go');
     if (!may.ready || !go.ready) return {ready:false,rows:[],summary:[],unmapped:[],hasSource:false};
-    const rows=[...may.rows,...go.rows]; const grouped=new Map();
-    for (const r of rows) { if (!r.materialCode || !r.unit) continue; const k=[r.materialCode,r.unit].map(norm).join('|'); if(!grouped.has(k)) grouped.set(k,{materialCode:r.materialCode,materialName:r.materialName,unit:r.unit,quantity:0,details:[],orders:new Set()}); const x=grouped.get(k); x.quantity+=r.quantity; x.details.push(r); x.orders.add(key(r.orderNo,r.model,r.color)); }
+    const rows=deduplicateBomRows([...may.rows,...go.rows]).filter(row => row.quantity > 0); const grouped=new Map();
+    for (const r of rows) { if (!r.materialCode || !r.unit) continue; const k=[r.materialCode,r.materialColor,r.unit].map(norm).join('|'); if(!grouped.has(k)) grouped.set(k,{materialCode:r.materialCode,materialName:r.materialName,materialColor:r.materialColor || '',unit:r.unit,quantity:0,details:[],orders:new Set()}); const x=grouped.get(k); x.quantity+=r.quantity; x.details.push(r); x.orders.add(key(r.orderNo,r.model,r.color)); }
     const summary=[...grouped.values()].map(({orders,...x})=>({...x,orderCount:orders.size})).sort((a,b)=>String(a.materialCode).localeCompare(String(b.materialCode),'vi'));
     const union=new Set(norms.filter(classify).map(r=>key(r.productionOrder,r.model,r.color)));
     const allChemical=WAREHOUSES.filter(w=>w.kind==='chemical').flatMap(w=>active(data.chemicalNorms,data.importMeta,`chemical-norms:${w.id}`).filter(r=>r.warehouseId===w.id));
@@ -99,7 +99,7 @@ export function calculateInventorySnapshot(data, warehouseId, { mode, issuedRows
     bases.set(key(order.orderNo,order.model,order.color),{qty,done,remaining});
     // getTheoreticalRequirements uses release as its base; set stages to zero so
     // the precomputed remainder is not subtracted again for direct BOM.
-    return {...order, productionQty:remaining, stageQuantities:{...order.stageQuantities,LAF_CUT:0,LVF_SEW:0,LVF_GO:0}};
+    return {...order, productionQty:includeCompleted && qty > 0 && done === qty && frequencies.get(k) === 1 ? qty : remaining, stageQuantities:{...order.stageQuantities,LAF_CUT:0,LVF_SEW:0,LVF_GO:0}};
   });
   // Warehouse stages are authoritative. Explicit conflicting BOM stages require review.
   const filteredBom = [];
@@ -232,7 +232,11 @@ export function calculateInventorySnapshot(data, warehouseId, { mode, issuedRows
   }
   const calculated = getTheoreticalRequirements({ ...data, productionOrders:orders, orders, bom:filteredBom, _snapshotStrictCoverage:true, importMeta:{...data.importMeta, 'production-orders':undefined} }, warehouseId);
   const rows = [
-    ...calculated.rows.map(row => ({...row, ...(bases.get(key(row.orderNo,row.model,row.color)) || {}), stage:stage.label, basisType:`Còn lại tại ${stage.label}`})),
+    ...calculated.rows.map(row => {
+      const basis = bases.get(key(row.orderNo,row.model,row.color));
+      const completed = includeCompleted && basis?.remaining === 0;
+      return {...row, ...basis, basisQty:completed ? 0 : row.basisQty, quantity:completed ? 0 : row.quantity, stage:stage.label, basisType:`Còn lại tại ${stage.label}`};
+    }),
     ...btpRows,
   ];
   const grouped = new Map();
@@ -280,39 +284,23 @@ export function buildStageExplanationRows(productionOrders = [], materialIssues 
     poIssueCount.set(po, (poIssueCount.get(po) || 0) + 1);
   }
   const rows = [];
-  for (const order of productionOrders || []) {
-    const s = order.stageQuantities || {};
-    const received = numberOrNull(s.RECEIVED) ?? 0;
-    const packed = numberOrNull(s.PACKED) ?? 0;
-    const downstreamEnd = Math.max(received, packed);
-    if (downstreamEnd <= 0) continue;
-
-    const rawChat = numberOrNull(s.LAF_CUT);
-    const rawMay = numberOrNull(s.LVF_SEW);
-    const rawGo = numberOrNull(s.LVF_GO);
-    const missingStages = [];
-    if ((rawChat ?? 0) < downstreamEnd) missingStages.push(`Chặt=${rawChat ?? 'trống'}`);
-    if ((rawMay ?? 0) < downstreamEnd) missingStages.push(`May=${rawMay ?? 'trống'}`);
-    if ((rawGo ?? 0) < downstreamEnd) missingStages.push(`Gò=${rawGo ?? 'trống'}`);
-    if (!missingStages.length) continue;
-
-    const poKey = norm(order.purchaseOrder);
+  for (const anomaly of detectProgressAnomalies(productionOrders)) {
+    const poKey = norm(anomaly.purchaseOrder);
     const issueLines = poKey ? (poIssueCount.get(poKey) || 0) : 0;
     const issueNote = issueLines > 0 ? `Có ${issueLines} dòng xuất NVL theo PO` : 'Không có xuất NVL theo PO';
-    const explanation = `Đã đóng thùng/nhập kho ${downstreamEnd} đôi nhưng thiếu ghi nhận (${missingStages.join(', ')}); ${issueNote}. Hệ thống tự suy luận đã SX tối thiểu ${downstreamEnd} đôi.`;
     rows.push({
-      orderNo: order.orderNo || '',
-      purchaseOrder: order.purchaseOrder || '',
-      model: order.model || '',
-      color: order.color || '',
-      plannedQty: numberOrNull(order.plannedQty) ?? 0,
-      rawChat: rawChat ?? 0,
-      rawMay: rawMay ?? 0,
-      rawGo: rawGo ?? 0,
-      packed,
-      received,
+      orderNo: anomaly.orderNo,
+      purchaseOrder: anomaly.purchaseOrder,
+      model: anomaly.model,
+      color: anomaly.color,
+      plannedQty: anomaly.baseQty,
+      rawChat: anomaly.cut,
+      rawMay: anomaly.sew,
+      rawGo: anomaly.go,
+      packed: anomaly.packed,
+      received: anomaly.received,
       issueLines,
-      explanation,
+      explanation: `${anomaly.message} ${issueNote}.`,
     });
   }
   return rows;
@@ -321,7 +309,7 @@ export function buildStageExplanationRows(productionOrders = [], materialIssues 
 export async function createSnapshotWorkbook(result, metadata) {
   const { default: ExcelJS }=await import('exceljs'); const wb=new ExcelJS.Workbook();
   const info=wb.addWorksheet('ThongTin');
-  for (const row of [['Mốc kiểm kê',metadata.asOf],['Kho',metadata.warehouse],['Công đoạn',result.stage],['Cơ sở',metadata.modeLabel],['Cách gộp',metadata.groupByName ? 'Gộp theo tên vật tư (ghép chung mã)' : 'Tách theo mã vật tư'],['Múi giờ thiết bị',metadata.timeZone || ''],['File tiến độ',metadata.progressSource || ''],['File định mức',metadata.normSource || ''],['File số đôi đã lĩnh',metadata.issuedSource || ''],['File kiểm đếm',metadata.countSource || ''],['Ghi chú','Tính theo dữ liệu đã nạp hiện tại, không tự dựng lại dữ liệu quá khứ. Số dở dang theo định mức; không phải tồn sổ.'],['Cảnh báo','Kiểm tra ChuaGhep và GiaiThich; kết quả có thể chưa đầy đủ.']]) info.addRow(row); info.columns=[{width:25},{width:85}];
+  for (const row of [['Mốc kiểm kê',metadata.asOf],['Kho',metadata.warehouse],['Công đoạn',result.stage],['Cơ sở',metadata.modeLabel],['Cách gộp',metadata.groupByName ? 'Gộp theo tên vật tư (ghép chung mã)' : 'Tách theo mã vật tư'],['Múi giờ thiết bị',metadata.timeZone || ''],['File tiến độ',metadata.progressSource || ''],['File định mức',metadata.normSource || ''],['File số đôi đã lĩnh',metadata.issuedSource || ''],['File kiểm đếm',metadata.countSource || ''],['Ghi chú','Tính theo dữ liệu đã nạp hiện tại, không tự dựng lại dữ liệu quá khứ. Số dở dang theo định mức; không phải tồn sổ.'],['Quy tắc tiến độ','Tính theo số gốc đã nhập; không suy diễn công đoạn trước từ công đoạn sau.'],['Cảnh báo','Kiểm tra ChuaGhep và GiaiThich; kết quả có thể chưa đầy đủ.']]) info.addRow(row); info.columns=[{width:25},{width:85}];
   const sum=wb.addWorksheet('TongHop'); sum.addRow(['Mã vật tư','Tên vật tư','Code màu','Đơn vị','Số chỉ lệnh','Tồn lý thuyết theo dở dang']);
   if (metadata.comparison) { sum.getRow(1).getCell(7).value='Đã lãnh kho tổng (chỉ lệnh dở dang)'; sum.getRow(1).getCell(8).value='Kiểm đếm thực tế'; sum.getRow(1).getCell(9).value='Chênh lệch tạm tính'; sum.getRow(1).getCell(10).value='Ghi chú'; }
   (metadata.comparison || metadata.summaryRows || result.summary).forEach(r=>sum.addRow([r.materialCode,r.materialName,r.materialColor || '',r.unit,r.orderCount,r.quantity, ...(metadata.comparison ? [r.issuedFromMain,r.actual,r.variance,r.comparison] : [])]));
@@ -334,14 +322,14 @@ export async function createSnapshotWorkbook(result, metadata) {
   explainRows.forEach(r=>explain.addRow([r.orderNo,r.purchaseOrder,r.model,r.color,r.plannedQty,r.rawChat,r.rawMay,r.rawGo,r.packed,r.received,r.issueLines,r.explanation]));
 
   const recon=wb.addWorksheet('ThucLanh_SoVoi_LyThuyet');
-  recon.addRow(['Mã vật tư','Tên vật tư','Code màu','Đơn vị','Tổng thực lãnh kho tổng','Lãnh cho chỉ lệnh dở dang (= cột G TongHop)','Lãnh cho đơn đã hoàn tất / đã nhập kho','Lãnh cho PO không có trong tiến độ','Xuất không gắn PO','Nhu cầu lý thuyết dở dang','Chênh lệch (Lãnh dở dang − Lý thuyết)','Ghi chú','Chi tiết PO']);
+  recon.addRow(['Mã vật tư','Tên vật tư','Code màu','Đơn vị','Tổng thực lãnh kho tổng','Lãnh cho chỉ lệnh dở dang (= cột G TongHop)','Lãnh cho đơn đã hoàn tất / đã nhập kho','Lãnh cho PO không có trong tiến độ','Xuất không gắn PO','Nhu cầu lý thuyết dở dang','Chênh lệch (Lãnh dở dang − Lý thuyết)','Ghi chú','Chi tiết PO','Chưa xác định (có tiến độ nhưng thiếu BOM/định mức)']);
   const reconRows = (metadata.materialIssues || []).length
     ? buildIssuedVsTheoryRows(metadata.materialIssues, result, metadata.warehouseId, { lvfStage: metadata.lvfStage, productionOrders: metadata.productionOrders, groupByName: metadata.groupByName })
     : [];
-  reconRows.forEach(r=>recon.addRow([r.materialCode,r.materialName,r.materialColor || '',r.unit,r.total,r.wip,r.done,r.notInProgress,r.noPo,r.theory,r.variance,r.note,r.poDetail]));
+  reconRows.forEach(r=>recon.addRow([r.materialCode,r.materialName,r.materialColor || '',r.unit,r.total,r.wip,r.done,r.notInProgress,r.noPo,r.theory,r.variance,r.note,r.poDetail,r.unknown]));
   if (reconRows.length) {
-    const t = reconRows.reduce((a,r)=>({total:a.total+r.total,wip:a.wip+r.wip,done:a.done+r.done,nip:a.nip+r.notInProgress,nopo:a.nopo+r.noPo}),{total:0,wip:0,done:0,nip:0,nopo:0});
-    const totalRow = recon.addRow(['TỔNG CỘNG','','','',t.total,t.wip,t.done,t.nip,t.nopo,'','','Tổng các đơn vị khác nhau chỉ mang tính tham khảo','']);
+    const t = reconRows.reduce((a,r)=>({total:a.total+r.total,wip:a.wip+r.wip,done:a.done+r.done,nip:a.nip+r.notInProgress,nopo:a.nopo+r.noPo,unknown:a.unknown+r.unknown}),{total:0,wip:0,done:0,nip:0,nopo:0,unknown:0});
+    const totalRow = recon.addRow(['TỔNG CỘNG','','','',t.total,t.wip,t.done,t.nip,t.nopo,'','','Tổng các đơn vị khác nhau chỉ mang tính tham khảo','',t.unknown]);
     totalRow.font = { bold: true };
   }
 
@@ -357,6 +345,8 @@ export async function createSnapshotWorkbook(result, metadata) {
   }
   sum.getColumn(1).width=24; sum.getColumn(2).width=52; sum.getColumn(3).width=24; sum.getColumn(4).width=8; sum.getColumn(10).width=34;
   for (const c of [6,7,8,9]) sum.getColumn(c).numFmt='#,##0.00';
+  sum.getColumn(9).numFmt='#,##0.000';
+  recon.getColumn(11).numFmt='#,##0.000';
   if (metadata.comparison) {
     const yellow={ type:'pattern', pattern:'solid', fgColor:{ argb:'FFFFF2CC' } };
     sum.eachRow((row)=>{ row.getCell(7).fill=yellow; });
@@ -375,20 +365,46 @@ const canonicalCode = (v) => (/^\d+$/.test(String(v).trim()) ? String(v).trim().
 export const ISSUE_CATEGORY = {
   WIP: 'Chỉ lệnh dở dang',
   DONE: 'Đơn đã hoàn tất công đoạn / đã nhập kho',
+  UNKNOWN: 'Chưa xác định (có tiến độ nhưng thiếu BOM/định mức)',
   NOT_IN_PROGRESS: 'PO không có trong file tiến độ',
   NO_PO: 'Xuất không gắn PO',
 };
 
 /**
- * Classify every main-warehouse issue line of the selected warehouse by the status of its PO:
- * only POs that still have unfinished pairs at the warehouse stage count toward TongHop.
+ * Which progress column decides "finished" for this warehouse/stage selection.
+ * LVF in "both" mode is finished only when May and Gò are both done.
+ */
+function progressStagesFor(warehouseId, lvfStage) {
+  if (warehouseId === 'LAF' || warehouseId === 'HOA_MAU_LAF') return ['LAF_CUT'];
+  if (warehouseId === 'LVF' || warehouseId === 'HOA_MAU_LVF') {
+    if (lvfStage === 'may') return ['LVF_SEW'];
+    if (lvfStage === 'go' || (!lvfStage && warehouseId === 'LVF')) return ['LVF_GO'];
+    return ['LVF_SEW', 'LVF_GO'];
+  }
+  return [];
+}
+
+/**
+ * Classify every main-warehouse issue line of the selected warehouse by the status of its PO.
+ * The PO status comes from the progress file itself: a PO with pairs still open at the
+ * warehouse stage is WIP even when it has no theoretical demand (missing BOM/norm), which
+ * is reported as UNKNOWN instead of being counted as finished.
  */
 export function classifyWarehouseIssues(materialIssues, result, warehouseId, { lvfStage = '', productionOrders = [] } = {}) {
-  const wipPOs = new Set((result?.rows || [])
+  const openPOs = new Set((result?.rows || [])
     .filter((r) => Number(r.basisQty) > 0 || Number(r.quantity) > 0)
     .map((r) => norm(r.purchaseOrder)).filter(Boolean));
   const knownPOs = new Set((productionOrders || []).map((o) => norm(o.purchaseOrder)).filter(Boolean));
   for (const r of result?.rows || []) if (r.purchaseOrder) knownPOs.add(norm(r.purchaseOrder));
+  const stageKeys = progressStagesFor(warehouseId, lvfStage);
+  const unfinishedProgressPOs = new Set();
+  for (const order of productionOrders || []) {
+    const po = norm(order.purchaseOrder);
+    if (!po || !stageKeys.length) continue;
+    const base = productionOrderQuantity(order);
+    const allComplete = base > 0 && stageKeys.every(key => validStageNum(order.stageQuantities?.[key]) === base);
+    if (!allComplete) unfinishedProgressPOs.add(po);
+  }
   const out = [];
   for (const row of materialIssues || []) {
     if (row.warehouseId !== warehouseId) continue;
@@ -401,9 +417,10 @@ export function classifyWarehouseIssues(materialIssues, result, warehouseId, { l
     const po = norm(row.po);
     let category;
     if (!po) category = 'NO_PO';
-    else if (wipPOs.has(po)) category = 'WIP';
-    else if (knownPOs.has(po)) category = 'DONE';
-    else category = 'NOT_IN_PROGRESS';
+    else if (!knownPOs.has(po)) category = 'NOT_IN_PROGRESS';
+    else if (unfinishedProgressPOs.has(po)) category = openPOs.has(po) ? 'WIP' : 'UNKNOWN';
+    else if (openPOs.has(po)) category = 'WIP';
+    else category = 'DONE';
     out.push({ ...row, issuedQty: qty, category });
   }
   return out;
@@ -437,7 +454,7 @@ export function buildIssuedVsTheoryRows(materialIssues, result, warehouseId, { l
   const map = new Map();
   const get = (code, name, unit, materialColor = '') => {
     const k = keyOf(code, name, unit, materialColor);
-    if (!map.has(k)) map.set(k, { codes: new Set(), names: [], materialColor: String(materialColor || '').trim(), unit, theory: 0, hasTheory: false, WIP: 0, DONE: 0, NOT_IN_PROGRESS: 0, NO_PO: 0, wipPOs: new Map(), donePOs: new Map(), otherPOs: new Map() });
+    if (!map.has(k)) map.set(k, { codes: new Set(), names: [], materialColor: String(materialColor || '').trim(), unit, theory: 0, hasTheory: false, WIP: 0, DONE: 0, UNKNOWN: 0, NOT_IN_PROGRESS: 0, NO_PO: 0, wipPOs: new Map(), donePOs: new Map(), unknownPOs: new Map(), otherPOs: new Map() });
     const x = map.get(k);
     if (code) x.codes.add(String(code).trim());
     if (name) x.names.push(name);
@@ -459,6 +476,7 @@ export function buildIssuedVsTheoryRows(materialIssues, result, warehouseId, { l
     x[l.category] += l.issuedQty;
     if (l.category === 'WIP') addPoQty(x.wipPOs, l.po, l.issuedQty);
     if (l.category === 'DONE') addPoQty(x.donePOs, l.po, l.issuedQty);
+    if (l.category === 'UNKNOWN') addPoQty(x.unknownPOs, l.po, l.issuedQty);
     if (l.category === 'NOT_IN_PROGRESS') addPoQty(x.otherPOs, l.po, l.issuedQty);
   }
   const formatPoMap = (poMap) => [...poMap.entries()]
@@ -467,18 +485,20 @@ export function buildIssuedVsTheoryRows(materialIssues, result, warehouseId, { l
     .join(', ');
   const rows = [];
   for (const x of map.values()) {
-    const total = x.WIP + x.DONE + x.NOT_IN_PROGRESS + x.NO_PO;
+    const total = x.WIP + x.DONE + x.UNKNOWN + x.NOT_IN_PROGRESS + x.NO_PO;
     if (total <= 0 && !x.hasTheory) continue;
     const name = x.names.find((n) => !/\bADIDAS\b/i.test(n)) || x.names[0] || '';
     const variance = x.WIP - x.theory;
     const notes = [];
     if (x.DONE > 0) notes.push(`${x.donePOs.size} PO đã hoàn tất/nhập kho vẫn có lãnh NVL`);
+    if (x.UNKNOWN > 0) notes.push(`${x.unknownPOs.size} PO còn dở dang nhưng thiếu BOM/định mức — chưa xác định`);
     if (x.NOT_IN_PROGRESS > 0) notes.push(`${x.otherPOs.size} PO không có trong tiến độ`);
     if (x.NO_PO > 0) notes.push('Có xuất không gắn PO');
     if (!x.hasTheory && total > 0) notes.push('Không có nhu cầu lý thuyết dở dang');
     const poParts = [];
     if (x.wipPOs.size) poParts.push(`Dở dang (${x.wipPOs.size}): ${formatPoMap(x.wipPOs)}`);
     if (x.donePOs.size) poParts.push(`Hoàn tất (${x.donePOs.size}): ${formatPoMap(x.donePOs)}`);
+    if (x.unknownPOs.size) poParts.push(`Chưa xác định (${x.unknownPOs.size}): ${formatPoMap(x.unknownPOs)}`);
     if (x.otherPOs.size) poParts.push(`Ngoài tiến độ (${x.otherPOs.size}): ${formatPoMap(x.otherPOs)}`);
     rows.push({
       materialCode: [...x.codes].join(' / '),
@@ -488,6 +508,7 @@ export function buildIssuedVsTheoryRows(materialIssues, result, warehouseId, { l
       total,
       wip: x.WIP,
       done: x.DONE,
+      unknown: x.UNKNOWN,
       notInProgress: x.NOT_IN_PROGRESS,
       noPo: x.NO_PO,
       theory: x.hasTheory ? x.theory : 0,
@@ -610,14 +631,27 @@ export function mergeRowsByMaterialName(rows) {
     const quantity = hasQty ? list.reduce((sum, r) => sum + (r.quantity ?? 0), 0) : null;
     const hasIssued = list.some((r) => r.issuedFromMain !== null && r.issuedFromMain !== undefined);
     const issuedFromMain = hasIssued ? list.reduce((sum, r) => sum + (r.issuedFromMain ?? 0), 0) : null;
-    const hasActual = list.some((r) => r.actual !== null && r.actual !== undefined);
-    const actual = hasActual ? list.reduce((sum, r) => sum + (r.actual ?? 0), 0) : null;
-    const variance = hasQty && hasActual ? actual - quantity : null;
+    // Counts are only added up when every code of the group was counted. A partially
+    // counted group has no actual/variance and never reads as "Đã đối chiếu", so a
+    // half-counted pair of codes cannot produce a false negative variance.
+    const countedByCode = new Map();
+    for (const r of list) {
+      const code = String(r.materialCode || '').trim();
+      const counted = r.actual !== null && r.actual !== undefined;
+      countedByCode.set(code, (countedByCode.get(code) || false) || counted);
+    }
+    const countedCodes = [...countedByCode].filter(([, counted]) => counted).map(([code]) => code);
+    const uncountedCodes = [...countedByCode].filter(([, counted]) => !counted).map(([code]) => code);
+    const partiallyCounted = countedCodes.length > 0 && uncountedCodes.length > 0;
+    const hasActual = countedCodes.length > 0;
+    const actual = hasActual && !partiallyCounted ? list.reduce((sum, r) => sum + (r.actual ?? 0), 0) : null;
+    const variance = hasQty && actual !== null ? actual - quantity : null;
     const details = list.flatMap((r) => r.details || []);
     const orderIds = new Set(details.map((d) => d.orderNo).filter(Boolean));
     const orderCount = orderIds.size || list.reduce((max, r) => Math.max(max, Number(r.orderCount) || 0), 0);
     let comparison;
-    if (actual === null) comparison = hasIssued && issuedFromMain > 0 && quantity === 0 ? 'Đã lãnh kho tổng — chưa đếm' : 'Chưa đếm';
+    if (partiallyCounted) comparison = 'Chưa đếm đủ';
+    else if (actual === null) comparison = hasIssued && issuedFromMain > 0 && quantity === 0 ? 'Đã lãnh kho tổng — chưa đếm' : 'Chưa đếm';
     else if (quantity === null) comparison = 'Ngoài kết quả đã ghép — cần rà soát';
     else if (list.some((r) => String(r.comparison || '').includes('Tạm tính'))) comparison = 'Tạm tính — còn dòng chưa ghép';
     else if (list.every((r) => String(r.comparison || '').includes('Ngoài BOM')) && quantity === 0) comparison = 'Ngoài BOM đơn dở dang';
@@ -626,6 +660,8 @@ export function mergeRowsByMaterialName(rows) {
       ...list[0],
       materialCode: codes.join(' / '),
       materialCodes: codes,
+      countedCodes,
+      uncountedCodes,
       materialName: preferredName,
       quantity,
       issuedFromMain,

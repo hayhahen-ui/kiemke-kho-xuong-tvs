@@ -243,6 +243,11 @@ td small { display: block; margin-top: 3px; color: #899796; font-size: 8px; line
 .mapping-warning { display: flex; align-items: center; gap: 10px; margin: 0 0 13px; padding: 11px 13px; color: #80613a; border: 1px solid #f0dfbd; border-radius: 9px; background: #fff9ec; font-size: 10px; line-height: 1.5; }
 .mapping-warning svg { flex: 0 0 auto; color: #b17c31; }
 .mapping-warning strong { color: #6f522b; }
+.progress-anomalies { align-items: flex-start; }
+.progress-anomalies details { margin-top: 4px; }
+.progress-anomalies summary { color: #6f522b; font-weight: 600; cursor: pointer; }
+.progress-anomalies ul { margin: 6px 0 0; padding-left: 18px; }
+.progress-anomalies li + li { margin-top: 3px; }
 .requirement-detail-scroll { max-height: 60vh; overflow: auto; border: 1px solid #e9efec; border-radius: 9px; }
 .requirement-detail-scroll table { min-width: 760px; }
 .requirement-detail-scroll th { position: sticky; top: 0; z-index: 1; }
