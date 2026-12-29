@@ -951,14 +951,15 @@ export async function getMyRole(client) {
 // Đã vá P0-7 (KHÔNG báo done khi ghi lỗi hoặc thiếu khóa) &
 //       P0-8 (chỉ INSERT dòng chưa có, TUYỆT ĐỐI KHÔNG ghi đè dữ liệu mới hơn)
 // ---------------------------------------------------------------------------
-function isMissingTableError(error) {
+export function isMissingTableError(error) {
   if (!error) return false;
   const code = String(error.code || '');
+  const status = Number(error.status ?? error.statusCode ?? 0);
   const msg = String(error.message || '');
-  return MISSING_TABLE_CODES.has(code) || /does not exist|schema cache|404/i.test(msg);
+  return MISSING_TABLE_CODES.has(code) || status === 404 || /does not exist|schema cache|404/i.test(msg);
 }
 
-async function fetchExistingRows(client, table, workspaceId, pageSize) {
+export async function fetchExistingRows(client, table, workspaceId, pageSize = PAGE_SIZE) {
   const byKey = new Map();
   let offset = 0;
   let total;
@@ -995,11 +996,11 @@ async function fetchExistingRows(client, table, workspaceId, pageSize) {
   return { byKey, error: null };
 }
 
-function jsonRoundTrip(value) {
+export function jsonRoundTrip(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
-function firstPayloadDiffKeys(expected, actual, limit = 5) {
+export function firstPayloadDiffKeys(expected, actual, limit = 5) {
   const e = expected && typeof expected === 'object' ? expected : {};
   const a = actual && typeof actual === 'object' ? actual : {};
   const all = [...new Set([...Object.keys(e), ...Object.keys(a)])];
@@ -1146,6 +1147,17 @@ export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
     // 1. Đọc legacy workspace_records phân trang (dùng sourceWorkspaceId UUID của bảng legacy)
     const { rows: legacy, error: readErr } = await readLegacyByType(client, sourceWorkspaceId, type, pageSize);
     if (readErr) {
+      if (isMissingTableError(readErr)) {
+        summary.legacyTableMissing = true;
+        summary.errors.push({
+          type: '*',
+          table: 'workspace_records',
+          phase: 'read_legacy',
+          code: readErr.code || '',
+          error: `Bảng legacy workspace_records không tồn tại trên Supabase (${readErr.message || String(readErr)}). Hãy nạp dữ liệu từ real-data-bundle.json bằng nút Seed hoặc scripts/seed-kk-from-bundle.mjs.`,
+        });
+        break;
+      }
       summary.errors.push({
         type,
         table: 'workspace_records',
@@ -1485,9 +1497,10 @@ export async function ensureMigrated(client, workspaceId, opts = {}) {
   const pending = TYPES.filter((t) => !doneSet.has(t));
   if (pending.length === 0) return { skipped: true, pending: [] };
 
+  // Dùng GET thay vì HEAD vì PostgREST trả body rỗng cho HEAD 404 làm mất mã PGRST205
   const probe = await client
     .from('workspace_records')
-    .select('entity_type', { head: true, count: 'exact' })
+    .select('entity_type')
     .limit(1);
   if (isMissingTableError(probe?.error)) {
     const now = new Date().toISOString();

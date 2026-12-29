@@ -14,6 +14,7 @@ import { ensureMigrated, ensureWorkspace, friendlyErrorMessage, getMyRole, loadK
 import { SNAPSHOT_DISCLAIMER, isCountEditable, latestSnapshotForWarehouse, listSnapshots, lockedMessage } from './lib/snapshot.js';
 import { applyManualCount, calculateInventorySnapshot, readIssuedWorkbook, createIssuedTemplate, createSnapshotWorkbook, readCountWorkbook, readWorkshopCounts, createCountTemplate, compareSnapshotCounts, mergeRowsByMaterialName, readMaterialIssueWorkbook, readBomDemandWorkbook, buildStageExplanationRows, classifyWarehouseIssues } from './lib/inventory-snapshot.js';
 import { fetchRealDataBundle } from './lib/real-data.js';
+import { seedFromBundle } from './lib/seed-bundle.js';
 import { readWorkshopWipReport, reconcileWorkshopWip, createWipReconcileWorkbook } from './lib/wip-reconcile.js';
 
 const USE_KK_SCHEMA = import.meta.env.VITE_KK_SCHEMA === 'true';
@@ -108,6 +109,9 @@ function App() {
   const [syncError, setSyncError] = useState('');
   const [migrationReport, setMigrationReport] = useState(null);
   const [migrationRetrying, setMigrationRetrying] = useState(false);
+  const [seedingBundle, setSeedingBundle] = useState(false);
+  const [seedProgress, setSeedProgress] = useState('');
+  const [seedReport, setSeedReport] = useState(null);
   const [cloudLoading, setCloudLoading] = useState(cloudMode);
   const [saving, setSaving] = useState(false);
   const [authFlow, setAuthFlow] = useState(() => initialAuthHashInfo.type);
@@ -274,6 +278,51 @@ function App() {
     }
   }, [migrationRetrying, notify, userRole, workspaceId]);
 
+  const seedBundleFile = useCallback(async (file) => {
+    if (!file || !USE_KK_SCHEMA || !supabase || !workspaceId || userRole !== 'he_thong' || seedingBundle) return;
+    setSeedingBundle(true);
+    setSeedProgress(`Đang đọc file ${file.name}...`);
+    try {
+      const text = await file.text();
+      const json = JSON.parse(text);
+      const result = await seedFromBundle(supabase, workspaceId, json, {
+        sourceFile: file.name,
+        onProgress: (ev) => {
+          if (ev.phase === 'insert') {
+            setSeedProgress(`Đang nạp ${ev.type} → ${ev.table}: ${ev.inserted}/${ev.total} dòng...`);
+          } else if (ev.phase === 'verified') {
+            setSeedProgress(`Đã đối soát ${ev.type} → ${ev.table}: đích ${ev.target} dòng.`);
+          }
+        },
+      });
+      if (result.status === 'failed') {
+        setMigrationReport(result);
+        setSeedReport(null);
+      } else {
+        setMigrationReport(null);
+        setSeedReport(result);
+        notify(
+          result.status === 'already-matched'
+            ? `Dữ liệu kk_* đã khớp sẵn với ${file.name} (insert-only, 0 ghi đè).`
+            : `Đã seed ${result.totalInserted} dòng mới vào 11 bảng kk_* và đối soát xong.`,
+        );
+      }
+      const refreshed = await loadKkRecords(supabase, workspaceId);
+      setData((prev) => ({ ...emptyData(), ...refreshed, workshopWipReports: prev.workshopWipReports, confirmedWip: prev.confirmedWip }));
+    } catch (error) {
+      const msg = error?.message || String(error);
+      setMigrationReport({
+        reason: 'bundle_seed_error',
+        sourceWorkspaceId: `bundle:${file.name}`,
+        targetWorkspaceId: workspaceId,
+        errors: [{ type: '*', table: 'bundle', phase: 'seed_bundle', code: error?.code || '', error: msg }],
+      });
+    } finally {
+      setSeedingBundle(false);
+      setSeedProgress('');
+    }
+  }, [notify, seedingBundle, userRole, workspaceId]);
+
   useEffect(() => {
     if (!USE_KK_SCHEMA || !supabase || !session?.user || !workspaceId) return undefined;
     const handle = startKkPolling(
@@ -361,6 +410,8 @@ function App() {
         setUserRole(null);
         setSyncError('');
         setMigrationReport(null);
+        setSeedReport(null);
+        setSeedProgress('');
         setData(emptyData());
         setCloudLoading(false);
       }
@@ -846,7 +897,22 @@ function App() {
             <MigrationWarningBanner
               report={migrationReport}
               retrying={migrationRetrying}
+              seeding={seedingBundle}
+              seedProgress={seedProgress}
               onRetry={userRole === 'he_thong' ? retryMigration : null}
+              onSeedBundle={userRole === 'he_thong' ? seedBundleFile : null}
+            />
+          )}
+          {cloudMode && USE_KK_SCHEMA && userRole === 'he_thong' && !migrationReport && (
+            seedReport || (!data.materials?.length && !data.productionOrders?.length && !data.materialIssues?.length && !data.chemicalNorms?.length)
+          ) && (
+            <BundleSeedPanel
+              workspaceId={workspaceId}
+              seeding={seedingBundle}
+              progress={seedProgress}
+              report={seedReport}
+              onSelectFile={seedBundleFile}
+              onDismiss={() => setSeedReport(null)}
             />
           )}
           {cloudMode && syncError && <div className="mapping-warning" style={{ marginBottom: 12 }}><CircleAlert size={16} /><span>{syncError}</span></div>}
@@ -1696,15 +1762,16 @@ function CloudAccessScreen({ error, onSignOut }) {
   return <div className="login-screen"><div className="login-card"><div className="brand-mark large"><ShieldCheck size={25} /></div><div className="eyebrow">KHO XƯỞNG · QUYỀN TRUY CẬP</div><h1>Chưa có workspace</h1><p>{error}</p><p>Hãy nhờ quản trị viên thêm email của bạn vào <code>workspace_members</code>, rồi đăng nhập lại.</p><button className="button button-primary full-width" onClick={onSignOut}>Đăng xuất</button></div></div>;
 }
 
-function MigrationWarningBanner({ report, retrying, onRetry }) {
+function MigrationWarningBanner({ report, retrying, seeding, seedProgress, onRetry, onSeedBundle }) {
   const [expanded, setExpanded] = useState(false);
   const errors = report?.summary?.errors || report?.errors || [];
-  const entityEntries = Object.entries(report?.summary?.entities || {});
+  const entityEntries = Object.entries(report?.summary?.entities || report?.entities || {});
   const sourceWs = report?.sourceWorkspaceId || report?.summary?.sourceWorkspaceId || '';
   const targetWs = report?.targetWorkspaceId || report?.summary?.targetWorkspaceId || '';
   const label = errors.length
     ? `${errors.length} lỗi`
     : (report?.reason || 'chưa hoàn tất');
+  const isBundleReport = report?.source === 'bundle';
 
   return (
     <div className="mapping-warning" style={{ flexDirection: 'column', alignItems: 'stretch', marginBottom: 12 }}>
@@ -1717,20 +1784,37 @@ function MigrationWarningBanner({ report, retrying, onRetry }) {
         >
           <CircleAlert size={16} />
           <span>
-            <strong>Cảnh báo migrate dữ liệu cũ:</strong> còn lỗi ở bước đối chiếu/ghi ({label}). Bấm để {expanded ? 'ẩn' : 'xem'} chi tiết từng lỗi.
+            <strong>{isBundleReport ? 'Cảnh báo seed từ bundle:' : 'Cảnh báo migrate dữ liệu cũ:'}</strong> còn lỗi ở bước đối chiếu/ghi ({label}). Bấm để {expanded ? 'ẩn' : 'xem'} chi tiết từng lỗi.
           </span>
         </button>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <button type="button" className="button button-ghost button-small" onClick={() => setExpanded((prev) => !prev)}>
             {expanded ? 'Ẩn chi tiết' : `Xem chi tiết (${label})`}
           </button>
+          {onSeedBundle && (
+            <label className="button button-primary button-small" style={{ cursor: seeding ? 'wait' : 'pointer', opacity: seeding ? 0.7 : 1 }}>
+              <Upload size={13} /> {seeding ? 'Đang seed...' : 'Seed từ bundle JSON'}
+              <input
+                type="file"
+                accept=".json,application/json"
+                hidden
+                disabled={seeding}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (file) onSeedBundle(file);
+                }}
+              />
+            </label>
+          )}
           {onRetry && (
-            <button type="button" className="button button-secondary button-small" onClick={onRetry} disabled={retrying}>
+            <button type="button" className="button button-secondary button-small" onClick={onRetry} disabled={retrying || seeding}>
               <RefreshCw size={13} /> {retrying ? 'Đang chạy...' : 'Thử migrate lại'}
             </button>
           )}
         </div>
       </div>
+      {seedProgress && <div style={{ marginTop: 6, fontSize: 12 }}>{seedProgress}</div>}
 
       {expanded && (
         <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid rgba(177, 124, 49, 0.3)', display: 'grid', gap: 10, fontSize: 12 }}>
@@ -1812,6 +1896,88 @@ function MigrationWarningBanner({ report, retrying, onRetry }) {
               </div>
             </div>
           )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function BundleSeedPanel({ workspaceId, seeding, progress, report, onSelectFile, onDismiss }) {
+  const entries = Object.entries(report?.entities || {});
+  const ok = Boolean(report && report.status !== 'failed');
+  return (
+    <div
+      className="mapping-warning"
+      style={{
+        flexDirection: 'column',
+        alignItems: 'stretch',
+        marginBottom: 12,
+        ...(ok ? { borderColor: 'rgba(27, 100, 71, 0.35)', background: 'rgba(27, 100, 71, 0.08)', color: 'inherit' } : {}),
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: '1 1 260px' }}>
+          <ShieldCheck size={16} />
+          {ok ? (
+            <span>
+              <strong>Đã đối soát xong dữ liệu bundle ({report.status}):</strong> chèn mới <strong>{report.totalInserted}</strong>, bỏ qua đã có <strong>{report.totalSkippedExisting}</strong>, tổng đích <code>{workspaceId}</code>: <strong>{report.totalTarget}</strong> dòng.
+            </span>
+          ) : (
+            <span>
+              <strong>Workspace <code>{workspaceId}</code> chưa có dữ liệu trên <code>kk_*</code>.</strong>{' '}
+              Chọn file <code>real-data-bundle.json</code> trên máy để seed <strong>insert-only</strong> vào 11 bảng <code>kk_*</code> (hoặc chạy <code>node scripts/seed-kk-from-bundle.mjs</code> không dùng <code>service_role</code>). File gốc không đóng gói vào <code>dist/</code> công khai.
+            </span>
+          )}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <label className="button button-primary button-small" style={{ cursor: seeding ? 'wait' : 'pointer', opacity: seeding ? 0.7 : 1 }}>
+            <Upload size={13} /> {seeding ? 'Đang seed...' : 'Chọn real-data-bundle.json'}
+            <input
+              type="file"
+              accept=".json,application/json"
+              hidden
+              disabled={seeding}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (file) onSelectFile(file);
+              }}
+            />
+          </label>
+          {ok && onDismiss && (
+            <button type="button" className="button button-ghost button-small" onClick={onDismiss}>Đóng</button>
+          )}
+        </div>
+      </div>
+      {progress && <div style={{ marginTop: 6, fontSize: 12 }}>{progress}</div>}
+      {entries.length > 0 && (
+        <div style={{ marginTop: 8, overflowX: 'auto', fontSize: 12 }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+            <thead>
+              <tr style={{ textAlign: 'left', borderBottom: '1px solid rgba(27, 100, 71, 0.25)' }}>
+                <th style={{ padding: '4px 6px' }}>Loại</th>
+                <th style={{ padding: '4px 6px' }}>Bảng đích</th>
+                <th style={{ padding: '4px 6px' }}>Nguồn</th>
+                <th style={{ padding: '4px 6px' }}>Đã chèn</th>
+                <th style={{ padding: '4px 6px' }}>Đã có</th>
+                <th style={{ padding: '4px 6px' }}>Đích kk_*</th>
+                <th style={{ padding: '4px 6px' }}>Trạng thái</th>
+              </tr>
+            </thead>
+            <tbody>
+              {entries.map(([type, st]) => (
+                <tr key={type} style={{ borderBottom: '1px solid rgba(27, 100, 71, 0.12)' }}>
+                  <td style={{ padding: '4px 6px' }}><code>{type}</code></td>
+                  <td style={{ padding: '4px 6px' }}><code>{st.table}</code></td>
+                  <td style={{ padding: '4px 6px' }}>{st.source}</td>
+                  <td style={{ padding: '4px 6px' }}>{st.inserted}</td>
+                  <td style={{ padding: '4px 6px' }}>{st.skippedExisting}</td>
+                  <td style={{ padding: '4px 6px' }}>{st.target}</td>
+                  <td style={{ padding: '4px 6px' }}>{st.done ? 'Đạt' : 'Lỗi'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       )}
     </div>
