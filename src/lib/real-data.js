@@ -37,12 +37,3 @@ export function unpackRealDataBundle(bundle) {
     bundleSourceDir: bundle.sourceDir || '',
   };
 }
-
-export async function fetchRealDataBundle() {
-  const response = await fetch(`/real-data-bundle.json?t=${Date.now()}`, { cache: 'no-store' });
-  if (!response.ok) {
-    throw new Error(`Không tải được gói dữ liệu thực tế (${response.status}).`);
-  }
-  const json = await response.json();
-  return unpackRealDataBundle(json);
-}

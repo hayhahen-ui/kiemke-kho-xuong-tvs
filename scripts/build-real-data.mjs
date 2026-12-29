@@ -10,7 +10,7 @@ const rootDir = path.resolve(__dirname, '..');
 const defaultDriveDir = 'O:\\1 KHOI VAN HANH\\BO PHAN KHO\\KIEM KE KHO - XUONG';
 const fallbackLocalDir = path.resolve(rootDir, '..', 'DU LIEU THAT');
 const realDataDir = process.env.DATA_DIR || (fs.existsSync(defaultDriveDir) ? defaultDriveDir : fallbackLocalDir);
-const publicDir = path.resolve(rootDir, 'public');
+const privateDir = path.resolve(rootDir, 'private-data');
 
 function fileFromDisk(filePath, name) {
   const buf = fs.readFileSync(filePath);
@@ -21,7 +21,7 @@ function fileFromDisk(filePath, name) {
 }
 
 async function main() {
-  fs.mkdirSync(publicDir, { recursive: true });
+  fs.mkdirSync(privateDir, { recursive: true, mode: 0o700 });
 
   const tdPath = path.join(realDataDir, 'TIEN-DO-SX-DONHANG.xlsx');
   const hmPath = path.join(realDataDir, 'DM-MATHANG-HOAMAU LAF-CANLUYEN.xlsx');
@@ -141,9 +141,9 @@ async function main() {
     },
   };
 
-  const outPath = path.join(publicDir, 'real-data-bundle.json');
+  const outPath = path.join(privateDir, 'real-data-' + Date.now() + '.json');
   const json = JSON.stringify(bundle);
-  fs.writeFileSync(outPath, json, 'utf8');
+  fs.writeFileSync(outPath, json, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
   console.log(`Wrote ${outPath} (${(json.length / 1024 / 1024).toFixed(2)} MB)`);
 }
 

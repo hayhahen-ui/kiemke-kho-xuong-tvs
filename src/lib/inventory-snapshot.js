@@ -524,7 +524,11 @@ export function buildIssuedVsTheoryRows(materialIssues, result, warehouseId, { l
 // not claimed as surplus when the theoretical side has gaps or no source.
 export function compareSnapshotCounts(result, countRows, warehouseId, { materialIssues = [], lvfStage = '', productionOrders = [] } = {}) {
   const byKey = new Map();
-  for (const c of countRows.filter(x=>x.warehouseId===warehouseId)) byKey.set([c.materialCode, c.materialColor || '', c.unit].map(norm).join('|'), c);
+  for (const c of countRows.filter(x => x.warehouseId === warehouseId)) {
+    const key = [c.materialCode, c.materialColor || '', c.unit].map(norm).join('|');
+    const prior = byKey.get(key);
+    byKey.set(key, prior ? { ...c, quantity: prior.quantity + c.quantity } : c);
+  }
   const hasIssueData = Array.isArray(materialIssues) && materialIssues.length > 0;
   const { byKey: issuedMap, byCanon: issuedCanon } = hasIssueData
     ? summarizeWarehouseIssued(materialIssues, result, warehouseId, { lvfStage, productionOrders })
@@ -559,7 +563,7 @@ export function compareSnapshotCounts(result, countRows, warehouseId, { material
     if (c) byKey.delete(matchedKey);
     const actual=c ? c.quantity : null;
     const issuedFromMain = takeIssued(r.materialCode, r.materialColor || '', r.unit);
-    return {...r,issuedFromMain,actual,variance:actual===null ? null : actual-r.quantity, comparison:actual===null ? 'Chưa đếm' : result.unmapped.length ? 'Tạm tính — còn dòng chưa ghép' : 'Đã đối chiếu'};
+    return {...r,countColor:c?.materialColor ?? (c ? '' : undefined),issuedFromMain,actual,variance:actual===null ? null : actual-r.quantity, comparison:actual===null ? 'Chưa đếm' : result.unmapped.length ? 'Tạm tính — còn dòng chưa ghép' : 'Đã đối chiếu'};
   });
   for (const c of byKey.values()) {
     const complete=result.hasSource && result.orderCount > 0 && !result.unmapped.length;
@@ -686,14 +690,16 @@ export function applyManualCount(countRows, warehouseId, row, rawValue) {
   const codesInRow = row.materialCodes?.length ? row.materialCodes : [row.materialCode];
   const codeSet = new Set(codesInRow.map(canonicalCode));
   const unitNorm = norm(row.unit);
-  const rowColor = String(row.materialColor || '').trim();
+  const rowColor = String(row.countColor ?? row.materialColor ?? '').trim();
   const colorNorm = norm(rowColor);
-  const filtered = (countRows || []).filter((c) => !(
+  const matches = (countRows || []).filter((c) =>
     c.warehouseId === warehouseId
     && codeSet.has(canonicalCode(c.materialCode))
     && norm(c.materialColor) === colorNorm
     && norm(c.unit) === unitNorm
-  ));
+  );
+  if (matches.length > 1) return { error: 'Nhiều dòng đếm cùng mã. Hãy sửa từng dòng trong file nguồn.' };
+  const filtered = (countRows || []).filter(c => c !== matches[0]);
   if (numericVal !== null) {
     filtered.push({
       warehouseId,
@@ -701,6 +707,7 @@ export function applyManualCount(countRows, warehouseId, row, rawValue) {
       materialName: row.materialName,
       materialColor: rowColor,
       unit: row.unit,
+      ...matches[0],
       quantity: numericVal,
     });
   }
@@ -770,8 +777,13 @@ export async function readWorkshopCounts(file) {
       const quantity=Number(raw.replace(',', '.'));
       if (!material || !warehouseId || !Number.isFinite(quantity) || quantity<0) { warnings.push(`${sheetName} dòng ${r}: thiếu danh mục, đơn vị, phân kho hoặc số đếm không hợp lệ.`); continue; }
       const materialColor=material.materialColor || parseWorkshopCountColor(s.getCell(r,5).value);
-      const k=[warehouseId,material.materialCode,materialColor,material.unit].map(norm).join('|');
-      if (!grouped.has(k)) grouped.set(k,{...material,materialColor,warehouseId,quantity:0,sourceRows:[]});
+      const base = [warehouseId, material.materialCode, materialColor, material.unit].map(norm).join('|');
+      const k = materialColor ? base : base + '|stt:' + id;
+      if (!grouped.has(k)) {
+        const row = { ...material, materialColor, warehouseId, quantity: 0, sourceRows: [] };
+        if (!materialColor) row.row_uid = [warehouseId, material.materialCode, material.unit, 'stt:' + id].join('|');
+        grouped.set(k, row);
+      }
       const x=grouped.get(k); x.quantity+=quantity; x.sourceRows.push(`${sheetName}!M${r} (STT ${id})`);
     }
   }

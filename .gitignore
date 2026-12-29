@@ -11,6 +11,7 @@ dist/
 *.bak
 npm-debug.log*
 private-data/
+sync-from-drive.log
 DU LIEU THAT/
 
 .vercel
