@@ -1,0 +1,569 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import {
+  ConflictError,
+  RlsError,
+  TABLE_BY_TYPE,
+  TYPES,
+  assignRowUidsByVariant,
+  deterministicUuid,
+  ensureMigrated,
+  friendlyErrorMessage,
+  isValidUuid,
+  keyFor,
+  kkEntityKey,
+  loadKkRecords,
+  materialIssueRowUid,
+  migrateLegacyRecords,
+  recordToRow,
+  rowToRecord,
+  saveKkRecords,
+  startKkPolling,
+  stateFingerprint,
+  updateBomAsDinhMuc,
+  workshopCountRowUid,
+} from './cloud.js';
+
+// Fake Supabase client in-memory (CHỈ mô phỏng logic client; RLS/trigger thật test riêng trên Postgres/Supabase)
+function createMemoryKkClient(opts = {}) {
+  const db = new Map();
+  const rlsDeny = new Set(opts.rlsDeny || []);
+  const deletedTables = [];
+  const updateBodies = [];
+  let role = opts.role ?? 'he_thong';
+  let uid = opts.uid ?? '00000000-0000-0000-0000-000000000001';
+  let failOn = opts.failOn || null;
+  let forceInsertError = opts.forceInsertError || null;
+  let missingTables = new Set(opts.missingTables || []);
+
+  function rowsOf(table) {
+    if (!db.has(table)) db.set(table, []);
+    return db.get(table);
+  }
+
+  const client = {
+    db,
+    rlsDeny,
+    deletedTables,
+    updateBodies,
+    setRole(next) { role = next; },
+    setFailOn(fn) { failOn = fn; },
+    setForceInsertError(err) { forceInsertError = err; },
+    setMissingTables(names) { missingTables = new Set(names); },
+    auth: {
+      async getUser() {
+        return { data: { user: uid ? { id: uid } : null }, error: null };
+      },
+    },
+    from(table) {
+      const state = {
+        table,
+        op: null,
+        payload: null,
+        filters: [],
+        orders: [],
+        range: null,
+        selectOpts: null,
+        selectCols: '*',
+        single: false,
+        onConflict: null,
+        limitN: null,
+      };
+      const api = {
+        select(cols = '*', selOpts = null) {
+          state.selectCols = cols;
+          state.selectOpts = selOpts;
+          if (!state.op) state.op = 'select';
+          return api;
+        },
+        insert(rows) {
+          state.op = 'insert';
+          state.payload = Array.isArray(rows) ? rows : [rows];
+          return api;
+        },
+        upsert(rows, upOpts = {}) {
+          state.op = 'upsert';
+          state.payload = Array.isArray(rows) ? rows : [rows];
+          state.onConflict = upOpts.onConflict || null;
+          return api;
+        },
+        update(row) {
+          state.op = 'update';
+          state.payload = row;
+          return api;
+        },
+        delete() {
+          state.op = 'delete';
+          return api;
+        },
+        eq(col, val) { state.filters.push([col, val]); return api; },
+        order(col, { ascending = true } = {}) { state.orders.push({ col, ascending }); return api; },
+        range(from, to) { state.range = [from, to]; return api; },
+        limit(n) { state.limitN = n; return api; },
+        maybeSingle() { state.single = true; return api; },
+        then(resolve, reject) {
+          Promise.resolve().then(() => exec(state)).then(resolve, reject);
+        },
+      };
+      return api;
+    },
+  };
+
+  function match(row, filters) {
+    return filters.every(([col, val]) => row[col] === val);
+  }
+
+  function exec(st) {
+    if (failOn) {
+      const err = failOn(st);
+      if (err) return { data: null, error: err };
+    }
+    if (missingTables.has(st.table)) {
+      return { data: null, count: null, error: { code: 'PGRST205', message: `Could not find the table 'public.${st.table}' in the schema cache` } };
+    }
+    const rows = rowsOf(st.table);
+
+    if (st.op === 'select') {
+      if (st.table === 'kk_user_roles' && st.filters.length === 1 && st.filters[0][0] === 'user_id') {
+        const hit = rows.find((r) => r.user_id === st.filters[0][1]) || (role ? { user_id: uid, role, warehouse_ids: [] } : null);
+        return { data: st.single ? hit : (hit ? [hit] : []), error: null };
+      }
+      if (rlsDeny.has(`${st.table}:select`)) {
+        return { data: null, error: { code: '42501', message: 'permission denied' } };
+      }
+      let out = rows.filter((r) => match(r, st.filters));
+      if (st.selectOpts?.head && st.selectOpts?.count === 'exact') {
+        return { data: null, count: out.length, error: null };
+      }
+      for (const { col, ascending } of [...st.orders].reverse()) {
+        out = [...out].sort((a, b) => {
+          const av = String(a[col] ?? '');
+          const bv = String(b[col] ?? '');
+          if (av < bv) return ascending ? -1 : 1;
+          if (av > bv) return ascending ? 1 : -1;
+          return 0;
+        });
+      }
+      if (st.range) out = out.slice(st.range[0], st.range[1] + 1);
+      if (st.limitN !== null) out = out.slice(0, st.limitN);
+      if (st.single) return { data: out[0] ?? null, error: null };
+      return { data: out, error: null };
+    }
+
+    if (st.op === 'insert') {
+      if (forceInsertError) {
+        const err = forceInsertError;
+        forceInsertError = null;
+        return { data: null, error: err };
+      }
+      if (rlsDeny.has(`${st.table}:insert`)) {
+        return { data: null, error: { code: '42501', message: 'new row violates row-level security policy' } };
+      }
+      const inserted = [];
+      for (const r of st.payload) {
+        if (r.entity_key && rows.some((x) => x.workspace_id === r.workspace_id && x.entity_key === r.entity_key)) {
+          return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint' } };
+        }
+        const now = new Date().toISOString();
+        const row = {
+          id: r.id ?? crypto.randomUUID(),
+          version: r.version ?? 1,
+          created_at: now,
+          updated_at: now,
+          payload: {},
+          ...r,
+        };
+        rows.push(row);
+        inserted.push(row);
+      }
+      return { data: inserted, error: null };
+    }
+
+    if (st.op === 'update') {
+      updateBodies.push({ table: st.table, body: { ...st.payload }, filters: [...st.filters] });
+      if (rlsDeny.has(`${st.table}:update`)) {
+        return { data: null, error: { code: '42501', message: 'new row violates row-level security policy' } };
+      }
+      const updated = [];
+      for (const r of rows) {
+        if (!match(r, st.filters)) continue;
+        Object.assign(r, st.payload);
+        r.version = Number(r.version ?? 1) + 1;
+        r.updated_at = new Date().toISOString();
+        updated.push(r);
+      }
+      return {
+        data: st.single ? (updated[0] ?? null) : updated,
+        error: null,
+      };
+    }
+
+    if (st.op === 'upsert') {
+      const keyCols = (st.onConflict || '').split(',').map((s) => s.trim()).filter(Boolean);
+      const out = [];
+      for (const r of st.payload) {
+        const idx = keyCols.length
+          ? rows.findIndex((x) => keyCols.every((c) => x[c] === r[c]))
+          : -1;
+        if (idx >= 0) {
+          Object.assign(rows[idx], r);
+          out.push(rows[idx]);
+        } else {
+          rows.push({ ...r });
+          out.push(r);
+        }
+      }
+      return { data: out, error: null };
+    }
+
+    if (st.op === 'delete') {
+      deletedTables.push(st.table);
+      const kept = rows.filter((r) => !match(r, st.filters));
+      db.set(st.table, kept);
+      return { data: [], error: null };
+    }
+
+    return { data: null, error: { code: 'UNKNOWN', message: 'unsupported op' } };
+  }
+
+  return client;
+}
+
+test('workshopCountRowUid & assignRowUidsByVariant keep colorless duplicates distinct and order-independent', () => {
+  const a = { warehouseId: 'LAF', materialCode: '003420', unit: 'MÉT', materialColor: '', quantity: 10 };
+  const b = { warehouseId: 'LAF', materialCode: '003420', unit: 'MÉT', materialColor: '', quantity: 25 };
+  const p1 = assignRowUidsByVariant('workshop_count', [a, b], 'ws-1');
+  const p2 = assignRowUidsByVariant('workshop_count', [b, a], 'ws-1');
+
+  assert.equal(p1.length, 2);
+  assert.notEqual(p1[0].row_uid, p1[1].row_uid);
+  assert.ok(isValidUuid(p1[0].row_uid));
+  assert.ok(isValidUuid(p1[1].row_uid));
+  // Thứ tự đảo ngược vẫn gán cùng row_uid cho cùng nội dung
+  const map1 = new Map(p1.map((r) => [r.quantity, r.row_uid]));
+  const map2 = new Map(p2.map((r) => [r.quantity, r.row_uid]));
+  assert.equal(map1.get(10), map2.get(10));
+  assert.equal(map1.get(25), map2.get(25));
+  assert.notEqual(kkEntityKey('workshop_count', p1[0]), kkEntityKey('workshop_count', p1[1]));
+});
+
+test('L12/L15: single-row variant gets ordinal 0 even inside larger mixed batch', () => {
+  const target = { warehouseId: 'LAF', materialCode: 'M99', unit: 'CÁI', materialColor: '', quantity: 3 };
+  const mixed = [
+    { warehouseId: 'LAF', materialCode: 'M01', unit: 'MÉT', materialColor: 'RED', quantity: 1 },
+    { warehouseId: 'LAF', materialCode: 'M02', unit: 'MÉT', materialColor: '', quantity: 2 },
+    target,
+  ];
+  const assignedMixed = assignRowUidsByVariant('workshop_count', mixed, 'ws-1');
+  const assignedSolo = assignRowUidsByVariant('workshop_count', [target], 'ws-1');
+  assert.equal(
+    assignedMixed.find((r) => r.materialCode === 'M99').row_uid,
+    assignedSolo[0].row_uid,
+  );
+});
+
+test('L14 & L40: recordToRow rejects missing or malformed row_uid', () => {
+  assert.throws(
+    () => recordToRow('kk_workshop_count', 'ws-1', { warehouseId: 'LAF', materialCode: 'M1', unit: 'MÉT' }),
+    /row_uid bắt buộc/,
+  );
+  assert.throws(
+    () => recordToRow('kk_workshop_count', 'ws-1', { warehouseId: 'LAF', materialCode: 'M1', unit: 'MÉT', row_uid: '------------------------------------' }),
+    /row_uid bắt buộc/,
+  );
+  assert.equal(isValidUuid('------------------------------------'), false);
+  assert.equal(isValidUuid(deterministicUuid('seed')), true);
+});
+
+test('L16: recordToRow omits payload when empty and preserves null quantity (blank count != 0)', () => {
+  const partialRow = recordToRow('kk_material', 'ws-1', { catalogNo: 1, version: 2 });
+  assert.equal('payload' in partialRow, true); // catalogNo là field nghiệp vụ
+  // Record hoàn toàn rỗng ngoài meta keys
+  const emptyRec = { id: 'abc', version: 2 };
+  const emptyRow = recordToRow('kk_order', 'ws-1', emptyRec, { entityKey: 'k1', warehouseId: 'LAF' });
+  assert.equal('payload' in emptyRow, false);
+
+  const uid = deterministicUuid('blank-qty');
+  const blankRow = recordToRow('kk_workshop_count', 'ws-1', {
+    warehouseId: 'LAF',
+    materialCode: 'M1',
+    unit: 'MÉT',
+    materialColor: '',
+    quantity: null,
+    row_uid: uid,
+  });
+  assert.equal(blankRow.qty, null);
+  const back = rowToRecord('kk_workshop_count', blankRow);
+  assert.equal(back.quantity, null);
+});
+
+test('P7/P18: material_issue preserves legacy 6-segment key + row_uid through save/load round-trip', async () => {
+  const client = createMemoryKkClient();
+  const issues = [
+    { warehouseId: 'HOA_MAU_LAF', po: '', stage: 'CÁN VẢI', materialCode: '002', unit: 'KÍ', materialColor: '', issuedQty: 5 },
+    { warehouseId: 'HOA_MAU_LAF', po: '', stage: 'CÁN VẢI', materialCode: '002', unit: 'KÍ', materialColor: '', issuedQty: 9 },
+  ];
+  const saved = await saveKkRecords(client, 'ws-1', { materialIssues: issues }, { changedTypes: ['material_issue'] });
+  assert.equal(saved.results.length, 2);
+  assert.equal(saved.results[0].entityKey.split('|').length, 7);
+
+  const loaded = await loadKkRecords(client, 'ws-1');
+  assert.equal(loaded.materialIssues.length, 2);
+  assert.ok(loaded.materialIssues.every((r) => isValidUuid(r.row_uid)));
+  assert.notEqual(loaded.materialIssues[0].row_uid, loaded.materialIssues[1].row_uid);
+  // keyFor() giữ đúng 6 segment theo hợp đồng cũ của repo (giữ dấu ở stage)
+  assert.equal(keyFor('material_issue', loaded.materialIssues[0]), 'HOA_MAU_LAF||CÁN VẢI|002|KÍ|');
+});
+
+test('real-data-bundle.json maps cleanly to unique kk_* entity keys with zero collisions', () => {
+  const bundle = JSON.parse(readFileSync(new URL('../../public/real-data-bundle.json', import.meta.url), 'utf8'));
+  const checks = [
+    ['material', bundle.materials],
+    ['bom', bundle.bom],
+    ['norm', bundle.norms],
+    ['production_order', bundle.productionOrders],
+    ['inventory', Object.values(bundle.inventory)],
+    ['import_meta', Object.values(bundle.importMeta)],
+    ['workshop_count', bundle.workshopCounts.rows],
+    ['material_issue', bundle.materialIssues],
+  ];
+  for (const [type, list] of checks) {
+    const table = TABLE_BY_TYPE[type];
+    const prepared = assignRowUidsByVariant(type, list, 'ws-real');
+    const seen = new Set();
+    for (const rec of prepared) {
+      const row = recordToRow(table, 'ws-real', rec);
+      assert.equal(seen.has(row.entity_key), false, `Trùng entity_key ở ${table}: ${row.entity_key}`);
+      seen.add(row.entity_key);
+    }
+    assert.equal(seen.size, list.length, `${table} phải giữ đủ ${list.length} dòng`);
+  }
+});
+
+test('saveKkRecords: optimistic locking inserts v1, updates v1->v2 without version in body, rejects stale v1', async () => {
+  const client = createMemoryKkClient();
+  const ins = await saveKkRecords(client, 'ws-1', {
+    materials: [{ catalogNo: 10, materialCode: 'M10', unit: 'MÉT' }],
+  }, { changedTypes: ['material'] });
+  assert.equal(ins.results[0].version, 1);
+
+  const upd = await saveKkRecords(client, 'ws-1', {
+    materials: [{ catalogNo: 10, materialCode: 'M10', unit: 'MÉT', note: 'v2', version: 1 }],
+  }, { changedTypes: ['material'] });
+  assert.equal(upd.results[0].version, 2);
+  assert.equal('version' in client.updateBodies[0].body, false);
+
+  await assert.rejects(
+    () => saveKkRecords(client, 'ws-1', {
+      materials: [{ catalogNo: 10, materialCode: 'M10', unit: 'MÉT', note: 'stale', version: 1 }],
+    }, { changedTypes: ['material'] }),
+    (err) => err instanceof ConflictError && err.actualVersion === 2 && err.expectedVersion === 1,
+  );
+  const friendly = friendlyErrorMessage(new ConflictError('kk_material', '10', 1, 2));
+  assert.match(friendly, /bị người khác sửa/);
+});
+
+test('saveKkRecords: blocks duplicate explicit keys, maps 23505 to ConflictError, maps 42501 viewer to Vietnamese RlsError', async () => {
+  const client = createMemoryKkClient();
+  const dupUid = deterministicUuid('same-uid');
+  await assert.rejects(
+    () => saveKkRecords(client, 'ws-1', {
+      workshopCounts: {
+        rows: [
+          { warehouseId: 'LAF', materialCode: 'M1', unit: 'MÉT', materialColor: '', quantity: 1, row_uid: dupUid },
+          { warehouseId: 'LAF', materialCode: 'M1', unit: 'MÉT', materialColor: '', quantity: 2, row_uid: dupUid },
+        ],
+      },
+    }, { changedTypes: ['workshop_count'] }),
+    /Trùng khóa/,
+  );
+
+  client.setForceInsertError({ code: '23505', message: 'duplicate key' });
+  await assert.rejects(
+    () => saveKkRecords(client, 'ws-1', { materials: [{ catalogNo: 99, materialCode: 'M99', unit: 'MÉT' }] }, { changedTypes: ['material'] }),
+    (err) => err instanceof ConflictError,
+  );
+
+  const viewerClient = createMemoryKkClient({ role: 'viewer', rlsDeny: ['kk_material:insert'] });
+  let caught = null;
+  try {
+    await saveKkRecords(viewerClient, 'ws-1', { materials: [{ catalogNo: 1, materialCode: 'M1', unit: 'MÉT' }] }, { changedTypes: ['material'] });
+  } catch (e) {
+    caught = e;
+  }
+  assert.ok(caught instanceof RlsError);
+  assert.match(friendlyErrorMessage(caught), /không có quyền ghi/);
+  assert.match(friendlyErrorMessage(caught), /kk_material/);
+});
+
+test('updateBomAsDinhMuc sends only allowed columns and rowToRecord overlays typed columns over payload', async () => {
+  const client = createMemoryKkClient();
+  const bom = { catalogNo: 1, plant: 'LAF', warehouseId: 'LAF', productKey: 'MOD_BLK', rate: 1.5 };
+  await saveKkRecords(client, 'ws-1', { bom: [bom] }, { changedTypes: ['bom'] });
+  const ek = keyFor('bom', bom);
+  await updateBomAsDinhMuc(client, 'ws-1', ek, 1, {
+    rate: 2.25,
+    receivedWarehouseId: 'LAF',
+    congDoan: 'Chặt',
+    materialCode: 'MUST_BE_IGNORED',
+  });
+  const lastUpdate = client.updateBodies.at(-1).body;
+  assert.deepEqual(Object.keys(lastUpdate).sort(), ['cong_doan', 'rate', 'received_warehouse_id']);
+
+  const loaded = await loadKkRecords(client, 'ws-1');
+  assert.equal(loaded.bom[0].rate, 2.25);
+  assert.equal(loaded.bom[0].receivedWarehouseId, 'LAF');
+  assert.equal(loaded.bom[0].congDoan, 'Chặt');
+  assert.equal(loaded.bom[0].version, 2);
+});
+
+test('loadKkRecords paginates > 1000 rows, reconstructs real app shape, and throws on DB error', async () => {
+  const client = createMemoryKkClient();
+  const many = Array.from({ length: 1205 }, (_, i) => ({ catalogNo: i + 1, materialCode: `M-${i}`, unit: 'MÉT' }));
+  await saveKkRecords(client, 'ws-1', {
+    materials: many,
+    inventory: { 'LAF|1': { plant: 'LAF', catalogNo: 1, received: 10, actual: 8 } },
+    importMeta: {
+      'workshop-counts': { taskId: 'workshop-counts', warnings: ['w1'], dates: { LAF: '2026-12-29' } },
+      'order-mapping': { taskId: 'order-mapping', orderMappings: [{ sourceOrderNo: 'A', targetOrderNo: 'B' }] },
+    },
+    workshopCounts: {
+      rows: [
+        { warehouseId: 'LAF', materialCode: 'M1', unit: 'MÉT', materialColor: '', quantity: 10 },
+        { warehouseId: 'LAF', materialCode: 'M1', unit: 'MÉT', materialColor: '', quantity: 20 },
+      ],
+    },
+  });
+
+  const state = await loadKkRecords(client, 'ws-1');
+  assert.equal(state.materials.length, 1205);
+  assert.equal(state.__meta.pages.material, 2);
+  assert.equal(Array.isArray(state.importMeta), false);
+  assert.equal(state.importMeta['workshop-counts'].dates.LAF, '2026-12-29');
+  assert.equal(state.orderMappings.length, 1);
+  assert.equal(state.inventory['LAF|1'].received, 10);
+  assert.equal(state.workshopCounts.rows.length, 2);
+  assert.deepEqual(state.workshopCounts.warnings, ['w1']);
+
+  client.setFailOn((st) => (st.table === 'kk_bom' ? { code: 'NET', message: 'timeout' } : null));
+  await assert.rejects(() => loadKkRecords(client, 'ws-1'), /timeout/);
+});
+
+test('migrateLegacyRecords preserves workspace_records, handles duplicates (P8) and material_issue row_uid (P18)', async () => {
+  const client = createMemoryKkClient();
+  client.db.set('workspace_records', [
+    { workspace_id: 'ws-1', entity_type: 'material', entity_key: '1', payload: { catalogNo: 1, materialCode: 'M1', unit: 'MÉT' } },
+    { workspace_id: 'ws-1', entity_type: 'material', entity_key: '1-dup', payload: { catalogNo: 1, materialCode: 'M1', unit: 'MÉT' } },
+    { workspace_id: 'ws-1', entity_type: 'workshop_count', entity_key: 'LAF|M1|MÉT|', payload: { warehouseId: 'LAF', materialCode: 'M1', unit: 'MÉT', materialColor: '', quantity: 4 } },
+    { workspace_id: 'ws-1', entity_type: 'workshop_count', entity_key: 'LAF|M1|MÉT', payload: { warehouseId: 'LAF', materialCode: 'M1', unit: 'MÉT', materialColor: '', quantity: 7 } },
+    { workspace_id: 'ws-1', entity_type: 'material_issue', entity_key: 'LAF|PO1|CHẶT|M1|MÉT|', payload: { warehouseId: 'LAF', po: 'PO1', stage: 'CHẶT', materialCode: 'M1', unit: 'MÉT', issuedQty: 12 } },
+  ]);
+
+  const s1 = await migrateLegacyRecords(client, 'ws-1');
+  assert.equal(s1.entities.material.source, 2);
+  assert.equal(s1.entities.material.uniqueSource, 1);
+  assert.equal(s1.entities.material.target, 1);
+  assert.equal(s1.entities.material.done, true);
+  assert.equal(s1.entities.workshop_count.target, 2);
+  assert.equal(s1.entities.material_issue.target, 1);
+  // Chạy lại idempotent (không trùng khóa material_issue nhờ P18)
+  const s2 = await migrateLegacyRecords(client, 'ws-1');
+  assert.equal(s2.errors.length, 0);
+  assert.equal(s2.entities.material_issue.target, 1);
+  // TUYỆT ĐỐI KHÔNG xóa workspace_records
+  assert.equal(client.deletedTables.includes('workspace_records'), false);
+  assert.equal(client.db.get('workspace_records').length, 5);
+});
+
+test('ensureMigrated skips non-he_thong (P12) and marks done when workspace_records missing (P10/P13)', async () => {
+  const viewer = createMemoryKkClient({ role: 'viewer' });
+  const r1 = await ensureMigrated(viewer, 'ws-1');
+  assert.deepEqual(r1, { skipped: true, reason: 'not_he_thong' });
+
+  const admin = createMemoryKkClient({ role: 'he_thong', missingTables: ['workspace_records'] });
+  const r2 = await ensureMigrated(admin, 'ws-1');
+  assert.deepEqual(r2, { skipped: true, reason: 'no_legacy_table' });
+  assert.equal(admin.db.get('kk_migration_log').length, TYPES.length);
+  assert.ok(admin.db.get('kk_migration_log').every((l) => l.done === true && l.source_count === 0));
+
+  // Transient error MUST NOT mark done=true
+  const adminErr = createMemoryKkClient({ role: 'he_thong' });
+  adminErr.setFailOn((st) => (st.table === 'workspace_records' ? { code: '503', message: 'service unavailable' } : null));
+  const r3 = await ensureMigrated(adminErr, 'ws-1');
+  assert.equal(r3.skipped, true);
+  assert.equal(r3.reason, 'legacy_probe_error');
+  assert.equal((adminErr.db.get('kk_migration_log') || []).length, 0);
+});
+
+test('L35: stateFingerprint detects mid-array edits and version bumps', () => {
+  const base = {
+    materials: [
+      { id: '1', version: 1, updatedAt: 't1' },
+      { id: '2', version: 1, updatedAt: 't1' },
+      { id: '3', version: 1, updatedAt: 't1' },
+    ],
+  };
+  const editedMid = {
+    materials: [
+      { id: '1', version: 1, updatedAt: 't1' },
+      { id: '2', version: 2, updatedAt: 't2' },
+      { id: '3', version: 1, updatedAt: 't1' },
+    ],
+  };
+  assert.notEqual(stateFingerprint(base), stateFingerprint(editedMid));
+});
+
+test('startKkPolling prevents overlap, backs off on error, and respects stop()', async () => {
+  const client = createMemoryKkClient();
+  let calls = 0;
+  let errors = 0;
+  client.setFailOn(() => {
+    calls += 1;
+    return { code: 'NET', message: 'offline' };
+  });
+  const backoffs = [];
+  const handle = startKkPolling(client, 'ws-1', null, () => {}, {
+    intervalMs: 15,
+    maxBackoffMs: 60,
+    onError: (_e, info) => {
+      errors += 1;
+      backoffs.push(info.nextBackoffMs);
+    },
+  });
+  await new Promise((r) => setTimeout(r, 85));
+  handle.stop();
+  const afterStop = calls;
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(errors >= 2);
+  assert.equal(backoffs[0], 30);
+  assert.equal(backoffs[1], 60);
+  assert.equal(calls, afterStop);
+});
+
+test('property test: 200 shuffled batches of colorless & colored rows never collide or drop', () => {
+  const base = [
+    { warehouseId: 'LAF', materialCode: '003420', unit: 'MÉT', materialColor: '', quantity: 1 },
+    { warehouseId: 'LAF', materialCode: '003420', unit: 'MÉT', materialColor: '', quantity: 2 },
+    { warehouseId: 'LAF', materialCode: '003420', unit: 'MÉT', materialColor: '', quantity: 2 },
+    { warehouseId: 'LAF', materialCode: '003420', unit: 'MÉT', materialColor: 'AETF', quantity: 3 },
+    { warehouseId: 'LAF', materialCode: '003420', unit: 'MÉT', materialColor: ' aetf ', quantity: 4 },
+    { warehouseId: 'LVF', materialCode: '003420', unit: 'MÉT', materialColor: '', quantity: 5 },
+  ];
+  let seed = 42;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  const refSet = new Set(
+    assignRowUidsByVariant('workshop_count', base, 'ws-fuzz').map((r) => kkEntityKey('workshop_count', r)),
+  );
+  assert.equal(refSet.size, base.length);
+  for (let trial = 0; trial < 200; trial += 1) {
+    const shuffled = [...base].sort(() => rand() - 0.5);
+    const out = assignRowUidsByVariant('workshop_count', shuffled, 'ws-fuzz');
+    assert.equal(out.length, base.length);
+    const keySet = new Set(out.map((r) => kkEntityKey('workshop_count', r)));
+    assert.deepEqual(keySet, refSet);
+  }
+});

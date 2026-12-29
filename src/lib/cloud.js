@@ -1,7 +1,100 @@
 import { inventoryKey, normalizeJoinKey, orderKey, productMappingKey } from './model.js';
 
-const TYPES = ['material', 'bom', 'order', 'inventory', 'norm', 'production_order', 'product_mapping', 'chemical_norm', 'import_meta', 'workshop_count', 'material_issue'];
+// ---------------------------------------------------------------------------
+// Ánh xạ entity_type cũ (workspace_records) -> bảng kk_* (Wave 3)
+// ---------------------------------------------------------------------------
+export const TABLE_BY_TYPE = Object.freeze({
+  material:         'kk_material',
+  bom:              'kk_bom',
+  order:            'kk_order',
+  inventory:        'kk_inventory',
+  norm:             'kk_norm',
+  production_order: 'kk_production_order',
+  product_mapping:  'kk_product_mapping',
+  chemical_norm:    'kk_chemical_norm',
+  import_meta:      'kk_import_meta',
+  workshop_count:   'kk_workshop_count',
+  material_issue:   'kk_material_issue',
+});
 
+export const TYPES = Object.freeze(Object.keys(TABLE_BY_TYPE));
+
+export const PAYLOAD_TYPE_MAP = Object.freeze({
+  materials:        'material',
+  bom:              'bom',
+  orders:           'order',
+  productionOrders: 'production_order',
+  productMappings:  'product_mapping',
+  chemicalNorms:    'chemical_norm',
+  importMeta:       'import_meta',
+  inventory:        'inventory',
+  norms:            'norm',
+  workshopCounts:   'workshop_count',
+  materialIssues:   'material_issue',
+});
+
+const PAGE_SIZE = 1000;
+const CHUNK_SIZE = 500;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const RLS_CODES = new Set(['42501', 'PGRST301', 'PGRST302']);
+const MISSING_TABLE_CODES = new Set(['42P01', 'PGRST205']);
+
+// ---------------------------------------------------------------------------
+// Lỗi chuẩn hóa (Optimistic locking & RLS)
+// ---------------------------------------------------------------------------
+export class ConflictError extends Error {
+  constructor(table, key, expectedVersion, actualVersion = null) {
+    super(
+      `Xung đột dữ liệu ở ${table} khóa ${key}: version hiện tại ${actualVersion ?? '?'} khác version gửi ${expectedVersion ?? '?'}. Tải lại rồi thử lại.`,
+    );
+    this.name = 'ConflictError';
+    this.table = table;
+    this.key = key;
+    this.expectedVersion = expectedVersion ?? null;
+    this.actualVersion = actualVersion ?? null;
+  }
+}
+
+export class RlsError extends Error {
+  constructor(table, op, code, message) {
+    super(`Không có quyền ${op} trên ${table}: ${message || code}`);
+    this.name = 'RlsError';
+    this.table = table;
+    this.op = op;
+    this.code = code;
+  }
+}
+
+export function mapSupabaseError(table, op, error) {
+  if (!error) return null;
+  const code = String(error.code || '');
+  const msg = error.message || String(error);
+  if (RLS_CODES.has(code) || /row-level security|permission denied/i.test(msg)) {
+    return new RlsError(table, op, code, msg);
+  }
+  return new Error(`${table} ${op}: [${code}] ${msg}`);
+}
+
+export function friendlyErrorMessage(err) {
+  if (!err) return 'Lỗi không xác định.';
+  if (err instanceof ConflictError) {
+    return `Dữ liệu đã bị người khác sửa (bảng ${err.table}, khóa ${err.key}). Bạn cần tải lại trang trước khi lưu tiếp.`;
+  }
+  if (err instanceof RlsError) {
+    if (err.op === 'insert' || err.op === 'update' || err.op === 'delete') {
+      return `Tài khoản của bạn không có quyền ghi vào ${err.table}. Chỉ vai he_thong và các vai nghiệp vụ được cấp đúng kho mới được ghi. Liên hệ quản trị để kiểm tra vai trò.`;
+    }
+    return `Tài khoản của bạn không có quyền đọc ${err.table}. Kiểm tra lại kho được gán.`;
+  }
+  const msg = err.message || String(err);
+  if (/Trùng khóa/.test(msg)) return msg;
+  if (/row_uid bắt buộc/.test(msg)) return msg;
+  return `Lỗi lưu dữ liệu: ${msg}`;
+}
+
+// ---------------------------------------------------------------------------
+// Legacy workspace_records helpers (giữ nguyên tương thích cho main / test cũ)
+// ---------------------------------------------------------------------------
 export async function ensureWorkspace(client) {
   const { data: memberships, error } = await client
     .from('workspace_members')
@@ -17,19 +110,23 @@ export async function ensureWorkspace(client) {
 
 export async function loadWorkspaceRecords(client, workspaceId) {
   const all = [];
-  for (let from = 0; ; from += 1000) {
+  for (let from = 0; ; from += PAGE_SIZE) {
     const { data, error } = await client
       .from('workspace_records')
       .select('entity_type, entity_key, payload')
       .eq('workspace_id', workspaceId)
       .order('entity_type')
       .order('entity_key')
-      .range(from, from + 999);
+      .range(from, from + PAGE_SIZE - 1);
     if (error) throw error;
     all.push(...(data || []));
-    if (!data || data.length < 1000) break;
+    if (!data || data.length < PAGE_SIZE) break;
   }
-  const state = { materials: [], bom: [], orders: [], productionOrders: [], productMappings: [], orderMappings: [], chemicalNorms: [], importMeta: {}, inventory: {}, norms: [], workshopCounts: null, materialIssues: [] };
+  const state = {
+    materials: [], bom: [], orders: [], productionOrders: [], productMappings: [],
+    orderMappings: [], chemicalNorms: [], importMeta: {}, inventory: {}, norms: [],
+    workshopCounts: null, materialIssues: [],
+  };
   const workshopByKey = new Map();
   const issueByKey = new Map();
   const putCanonical = (map, type, row) => {
@@ -71,6 +168,9 @@ export async function loadWorkspaceRecords(client, workspaceId) {
   return state;
 }
 
+// ---------------------------------------------------------------------------
+// Canonical keys (giữ nguyên 100% hợp đồng keyFor của repo thật)
+// ---------------------------------------------------------------------------
 export function keyFor(type, item) {
   if (type === 'material') return String(item.catalogNo);
   if (type === 'bom') return `${item.catalogNo}|${item.plant || 'ALL'}|${item.warehouseId || ''}|${item.productKey}|${item.operation || ''}|${item.supplyRoute || ''}|${item.size || ''}|${item.process || ''}`;
@@ -82,9 +182,9 @@ export function keyFor(type, item) {
   if (type === 'chemical_norm') return `${item.warehouseId}|${item.batchId || 'legacy'}|${item.sourceRow || crypto.randomUUID()}`;
   if (type === 'import_meta') return item.taskId;
   // Format: warehouseId|materialCode|unit|normalizedMaterialColor (4 segments; empty color keeps trailing '|')
-  if (type === 'workshop_count') return `${item.warehouseId}|${item.materialCode}|${item.unit}|${normalizeJoinKey(item.materialColor)}`;
+  if (type === 'workshop_count') return `${item.warehouseId}|${item.materialCode}|${item.unit}|${normalizeJoinKey(item.materialColor ?? item.normalizedColor ?? item.normalized_color ?? item.color)}`;
   // Format: warehouseId|po|stage|materialCode|unit|normalizedMaterialColor (6 segments; empty color keeps trailing '|')
-  if (type === 'material_issue') return `${item.warehouseId}|${item.po || ''}|${item.stage || ''}|${item.materialCode}|${item.unit || ''}|${normalizeJoinKey(item.materialColor)}`;
+  if (type === 'material_issue') return `${item.warehouseId}|${item.po || ''}|${item.stage || ''}|${item.materialCode}|${item.unit || ''}|${normalizeJoinKey(item.materialColor ?? item.normalizedColor ?? item.normalized_color ?? item.color)}`;
   return crypto.randomUUID();
 }
 
@@ -119,8 +219,8 @@ export async function saveWorkspaceRecords(client, workspaceId, userId, payload,
       if (keys.has(row.entity_key)) throw new Error(`Trùng khóa lưu ${type}: ${row.entity_key}. Dừng để tránh mất dữ liệu; cần rà soát và sao lưu.`);
       keys.add(row.entity_key);
     }
-    for (let index = 0; index < rows.length; index += 500) {
-      const { error } = await client.from('workspace_records').upsert(rows.slice(index, index + 500), {
+    for (let index = 0; index < rows.length; index += CHUNK_SIZE) {
+      const { error } = await client.from('workspace_records').upsert(rows.slice(index, index + CHUNK_SIZE), {
         onConflict: 'workspace_id,entity_type,entity_key',
       });
       if (error) throw error;
@@ -131,16 +231,882 @@ export async function saveWorkspaceRecords(client, workspaceId, userId, payload,
           .map((item) => legacyKeyFor(type, item))
           .filter((k) => k && !keys.has(k)),
       )];
-      for (let index = 0; index < legacyKeys.length; index += 500) {
+      for (let index = 0; index < legacyKeys.length; index += CHUNK_SIZE) {
         const table = client.from('workspace_records');
         if (typeof table.delete !== 'function') break;
         const { error } = await table
           .delete()
           .eq('workspace_id', workspaceId)
           .eq('entity_type', type)
-          .in('entity_key', legacyKeys.slice(index, index + 500));
+          .in('entity_key', legacyKeys.slice(index, index + CHUNK_SIZE));
         if (error) throw error;
       }
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3: Định danh dòng ổn định (row_uid) cho workshop_count / material_issue
+// ---------------------------------------------------------------------------
+export function isValidUuid(value) {
+  return typeof value === 'string' && UUID_RE.test(value.trim());
+}
+
+function fnv1a64(str) {
+  let h = 0xcbf29ce484222325n;
+  const p = 0x100000001b3n;
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= BigInt(str.charCodeAt(i));
+    h = (h * p) & 0xffffffffffffffffn;
+  }
+  return h.toString(16).padStart(16, '0');
+}
+
+// Sinh UUID v4-like deterministic từ seed (ổn định giữa các lần migrate).
+export function deterministicUuid(seed) {
+  const s = String(seed ?? '');
+  const a = fnv1a64(`${s}|a`);
+  const b = fnv1a64(`${s}|b`);
+  const hex = (a + b).padEnd(32, '0').slice(0, 32);
+  const v4 = `${hex.slice(0, 12)}4${hex.slice(13, 16)}8${hex.slice(17, 32)}`;
+  return `${v4.slice(0, 8)}-${v4.slice(8, 12)}-${v4.slice(12, 16)}-${v4.slice(16, 20)}-${v4.slice(20, 32)}`;
+}
+
+function existingRowUid(rec) {
+  const raw = rec?.row_uid ?? rec?.rowUid;
+  return isValidUuid(raw) ? raw.trim().toLowerCase() : null;
+}
+
+function normalizedColorOf(rec) {
+  return normalizeJoinKey(rec?.materialColor ?? rec?.normalizedColor ?? rec?.normalized_color ?? rec?.color ?? '');
+}
+
+const VOLATILE_SORT_KEYS = new Set(['row_uid', 'rowUid', 'version', 'createdAt', 'updatedAt', 'created_at', 'updated_at', 'id', '__ordinal', '__key']);
+
+function stableCanonicalString(value) {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableCanonicalString).join(',')}]`;
+  const keys = Object.keys(value)
+    .filter((k) => !VOLATILE_SORT_KEYS.has(k) && value[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableCanonicalString(value[k])}`).join(',')}}`;
+}
+
+function stableOrdinal(rec, idxInVariant, totalInVariant) {
+  if (Number.isInteger(rec?.__ordinal) && rec.__ordinal >= 0) return rec.__ordinal;
+  if (totalInVariant <= 1) return 0;
+  return idxInVariant;
+}
+
+export function workshopCountRowUid(rec, idxInVariant = 0, totalInVariant = 1, workspaceId = '') {
+  const existing = existingRowUid(rec);
+  if (existing) return existing;
+  const ws = String(workspaceId || rec?.workspaceId || rec?.workspace_id || '');
+  const wh = String(rec?.warehouseId ?? rec?.warehouse_id ?? '');
+  const mc = String(rec?.materialCode ?? rec?.material_code ?? '');
+  const un = String(rec?.unit ?? '');
+  const col = normalizedColorOf(rec);
+  const ord = stableOrdinal(rec, idxInVariant, totalInVariant);
+  return deterministicUuid(`wc|${ws}|${wh}|${mc}|${un}|${col}|${ord}`);
+}
+
+export function materialIssueRowUid(rec, idxInVariant = 0, totalInVariant = 1, workspaceId = '') {
+  const existing = existingRowUid(rec);
+  if (existing) return existing;
+  const ws = String(workspaceId || rec?.workspaceId || rec?.workspace_id || '');
+  const wh = String(rec?.warehouseId ?? rec?.warehouse_id ?? '');
+  const po = String(rec?.po ?? rec?.poCode ?? rec?.po_code ?? '');
+  const st = String(rec?.stage ?? rec?.congDoan ?? rec?.cong_doan ?? '');
+  const mc = String(rec?.materialCode ?? rec?.material_code ?? '');
+  const un = String(rec?.unit ?? '');
+  const col = normalizedColorOf(rec);
+  const ord = stableOrdinal(rec, idxInVariant, totalInVariant);
+  return deterministicUuid(`mi|${ws}|${wh}|${po}|${st}|${mc}|${un}|${col}|${ord}`);
+}
+
+export function keyForMaterialIssue(rec, idxInVariant = 0, totalInVariant = 1, workspaceId = '') {
+  const ru = existingRowUid(rec) ?? materialIssueRowUid(rec, idxInVariant, totalInVariant, workspaceId);
+  return `${keyFor('material_issue', rec)}|${ru}`;
+}
+
+export function kkEntityKey(type, rec) {
+  if (type === 'workshop_count' || type === 'material_issue') {
+    const ru = existingRowUid(rec);
+    if (!ru) throw new Error(`row_uid bắt buộc (UUID hợp lệ) cho ${type}`);
+    return `${keyFor(type, rec)}|${ru}`;
+  }
+  return keyFor(type, rec);
+}
+
+// L12/L15 (đã sửa) + sort ổn định trên record thật (không phụ thuộc rec.payload)
+export function assignRowUidsByVariant(type, list, workspaceId = '') {
+  if (type !== 'workshop_count' && type !== 'material_issue') return [...list];
+  const variants = new Map();
+  for (const rec of list) {
+    const vk = keyFor(type, rec);
+    if (!variants.has(vk)) variants.set(vk, []);
+    variants.get(vk).push(rec);
+  }
+  const out = [];
+  for (const [, group] of variants) {
+    const sorted = [...group].sort((a, b) => {
+      const ca = stableCanonicalString(a.payload && typeof a.payload === 'object' ? { ...a, ...a.payload } : a);
+      const cb = stableCanonicalString(b.payload && typeof b.payload === 'object' ? { ...b, ...b.payload } : b);
+      if (ca < cb) return -1;
+      if (ca > cb) return 1;
+      return String(a.id ?? '').localeCompare(String(b.id ?? ''));
+    });
+    const used = new Set();
+    for (const rec of sorted) {
+      const ru = existingRowUid(rec);
+      if (ru) used.add(ru);
+    }
+    const total = sorted.length;
+    sorted.forEach((rec, idx) => {
+      const explicit = existingRowUid(rec);
+      if (explicit) {
+        out.push({ ...rec, row_uid: explicit });
+        return;
+      }
+      // Tránh sinh trùng với row_uid đã tồn tại trong cùng biến thể
+      let ord = stableOrdinal(rec, idx, total);
+      let candidate = type === 'workshop_count'
+        ? workshopCountRowUid(rec, ord, total, workspaceId)
+        : materialIssueRowUid(rec, ord, total, workspaceId);
+      while (used.has(candidate)) {
+        ord += 1;
+        candidate = type === 'workshop_count'
+          ? workshopCountRowUid({ ...rec, __ordinal: ord }, ord, Math.max(total, ord + 1), workspaceId)
+          : materialIssueRowUid({ ...rec, __ordinal: ord }, ord, Math.max(total, ord + 1), workspaceId);
+      }
+      used.add(candidate);
+      out.push({ ...rec, row_uid: candidate });
+    });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Chuyển đổi row kk_* <-> record app
+// ---------------------------------------------------------------------------
+const COL_MAP = Object.freeze({
+  kk_material:         { material_code: 'materialCode', unit: 'unit' },
+  kk_bom:              { material_code: 'materialCode', unit: 'unit', rate: 'rate',
+                         received_warehouse_id: 'receivedWarehouseId', cong_doan: 'congDoan' },
+  kk_order:            { order_code: 'orderNo' },
+  kk_inventory:        { material_code: 'materialCode', unit: 'unit', qty: 'quantity' },
+  kk_norm:             { material_code: 'materialCode', unit: 'unit' },
+  kk_production_order: { po_code: 'purchaseOrder' },
+  kk_product_mapping:  { product_code: 'sourceProductCode' },
+  kk_chemical_norm:    { chemical_code: 'materialCode', unit: 'unit' },
+  kk_import_meta:      { meta_key: 'taskId' },
+  kk_workshop_count:   { material_code: 'materialCode', unit: 'unit',
+                         normalized_color: 'normalizedColor', row_uid: 'row_uid', qty: 'quantity' },
+  kk_material_issue:   { po: 'po', stage: 'stage', material_code: 'materialCode', unit: 'unit',
+                         normalized_color: 'normalizedColor', row_uid: 'row_uid', issue_code: 'issueCode' },
+});
+
+const META_RECORD_KEYS = new Set([
+  'id', 'workspaceId', 'workspace_id', 'version', 'createdAt', 'updatedAt',
+  'created_at', 'updated_at', '__ordinal', '__key', 'rowUid',
+]);
+
+const SHARED_WAREHOUSE_TABLES = new Set([
+  'kk_material', 'kk_bom', 'kk_order', 'kk_inventory', 'kk_norm',
+  'kk_production_order', 'kk_product_mapping', 'kk_import_meta',
+]);
+
+function deriveWarehouseId(table, rec, fallback = '') {
+  const direct = rec?.warehouseId ?? rec?.warehouse_id ?? '';
+  if (String(direct).trim()) return String(direct).trim();
+  if (table === 'kk_inventory' && rec?.plant) return String(rec.plant).trim();
+  if (table === 'kk_bom' && rec?.plant) return String(rec.plant).trim();
+  if (fallback) return String(fallback).trim();
+  if (SHARED_WAREHOUSE_TABLES.has(table)) return '';
+  return '';
+}
+
+export function rowToRecord(table, row) {
+  const map = COL_MAP[table] || {};
+  const rec = {};
+  if (row.payload && typeof row.payload === 'object') {
+    Object.assign(rec, row.payload);
+  }
+  // Cột DB typed luôn thắng payload (đảm bảo update riêng rate/received_warehouse_id/cong_doan của dinh_muc có hiệu lực)
+  for (const [col, prop] of Object.entries(map)) {
+    if (row[col] !== undefined && row[col] !== null) {
+      rec[prop] = row[col];
+    } else if (table === 'kk_workshop_count' && col === 'qty' && row[col] === null) {
+      rec.quantity = null;
+    }
+  }
+  // P18 (đã sửa): cả kk_workshop_count lẫn kk_material_issue đều giữ row_uid
+  if (table === 'kk_workshop_count' || table === 'kk_material_issue') {
+    if (row.row_uid) rec.row_uid = row.row_uid;
+    rec.normalizedColor = row.normalized_color ?? normalizedColorOf(rec);
+    if (rec.materialColor === undefined) rec.materialColor = '';
+  }
+  if (row.warehouse_id && !rec.warehouseId && table !== 'kk_inventory') {
+    rec.warehouseId = row.warehouse_id;
+  }
+  if (table === 'kk_workshop_count' || table === 'kk_material_issue' || table === 'kk_chemical_norm') {
+    rec.warehouseId = row.warehouse_id ?? rec.warehouseId ?? '';
+  }
+  if (row.id !== undefined) rec.id = row.id;
+  if (row.workspace_id !== undefined) rec.workspaceId = row.workspace_id;
+  if (row.version !== undefined) rec.version = Number(row.version);
+  if (row.created_at !== undefined) rec.createdAt = row.created_at;
+  if (row.updated_at !== undefined) rec.updatedAt = row.updated_at;
+  return rec;
+}
+
+export function recordToRow(table, workspaceId, rec, extras = {}) {
+  const type = Object.entries(TABLE_BY_TYPE).find(([, t]) => t === table)?.[0];
+  if (!type) throw new Error(`Bảng không hợp lệ: ${table}`);
+
+  const warehouseId = deriveWarehouseId(table, rec, extras.warehouseId ?? '');
+  if ((table === 'kk_workshop_count' || table === 'kk_material_issue' || table === 'kk_chemical_norm') && !warehouseId) {
+    throw new Error(`warehouse_id bắt buộc cho ${table}`);
+  }
+
+  let rowUid = null;
+  if (table === 'kk_workshop_count' || table === 'kk_material_issue') {
+    rowUid = existingRowUid(rec) ?? existingRowUid(extras);
+    // L14 (đã sửa): bắt buộc có row_uid hợp lệ, không rơi về random ở DB
+    if (!rowUid) throw new Error(`row_uid bắt buộc (UUID hợp lệ) cho ${table}`);
+  }
+
+  const normalizedRec = rowUid ? { ...rec, row_uid: rowUid } : rec;
+  const entityKey = extras.entityKey ?? kkEntityKey(type, normalizedRec);
+  const row = {
+    workspace_id: workspaceId,
+    warehouse_id: warehouseId,
+    entity_key: entityKey,
+  };
+
+  if (table === 'kk_material') {
+    if (rec.materialCode !== undefined) row.material_code = rec.materialCode == null ? null : String(rec.materialCode);
+    if (rec.unit !== undefined) row.unit = rec.unit == null ? null : String(rec.unit);
+  } else if (table === 'kk_bom') {
+    if (rec.materialCode !== undefined) row.material_code = rec.materialCode == null ? null : String(rec.materialCode);
+    if (rec.unit !== undefined) row.unit = rec.unit == null ? null : String(rec.unit);
+    if (rec.rate !== undefined) row.rate = rec.rate === '' || rec.rate === null ? 0 : Number(rec.rate);
+    if (rec.receivedWarehouseId !== undefined) row.received_warehouse_id = rec.receivedWarehouseId;
+    if (rec.congDoan !== undefined) row.cong_doan = rec.congDoan;
+  } else if (table === 'kk_order') {
+    if (rec.orderNo !== undefined) row.order_code = rec.orderNo == null ? null : String(rec.orderNo);
+  } else if (table === 'kk_inventory') {
+    if (rec.materialCode !== undefined) row.material_code = rec.materialCode == null ? null : String(rec.materialCode);
+    if (rec.unit !== undefined) row.unit = rec.unit == null ? null : String(rec.unit);
+    const q = rec.quantity ?? rec.qty;
+    if (q !== undefined && q !== null && q !== '') row.qty = Number(q);
+  } else if (table === 'kk_norm') {
+    if (rec.materialCode !== undefined) row.material_code = rec.materialCode == null ? null : String(rec.materialCode);
+    if (rec.unit !== undefined) row.unit = rec.unit == null ? null : String(rec.unit);
+  } else if (table === 'kk_production_order') {
+    if (rec.purchaseOrder !== undefined || rec.poCode !== undefined) {
+      row.po_code = String(rec.purchaseOrder ?? rec.poCode ?? '');
+    }
+  } else if (table === 'kk_product_mapping') {
+    if (rec.sourceProductCode !== undefined || rec.productCode !== undefined) {
+      row.product_code = String(rec.sourceProductCode ?? rec.productCode ?? '');
+    }
+  } else if (table === 'kk_chemical_norm') {
+    if (rec.materialCode !== undefined || rec.chemicalCode !== undefined) {
+      row.chemical_code = String(rec.materialCode ?? rec.chemicalCode ?? '');
+    }
+    if (rec.unit !== undefined) row.unit = rec.unit == null ? null : String(rec.unit);
+  } else if (table === 'kk_import_meta') {
+    if (rec.taskId !== undefined || rec.metaKey !== undefined) {
+      row.meta_key = String(rec.taskId ?? rec.metaKey ?? '');
+    }
+  } else if (table === 'kk_workshop_count') {
+    row.material_code = String(rec.materialCode ?? rec.material_code ?? '');
+    row.unit = String(rec.unit ?? '');
+    row.normalized_color = normalizedColorOf(rec);
+    row.row_uid = rowUid;
+    const q = rec.quantity !== undefined ? rec.quantity : rec.qty;
+    // Giữ null khi ô trống — không tự đổi ô trống thành 0
+    if (q !== undefined) row.qty = q === null || q === '' ? null : Number(q);
+  } else if (table === 'kk_material_issue') {
+    row.po = String(rec.po ?? rec.poCode ?? rec.po_code ?? '');
+    row.stage = String(rec.stage ?? rec.congDoan ?? rec.cong_doan ?? '');
+    row.material_code = String(rec.materialCode ?? rec.material_code ?? '');
+    row.unit = String(rec.unit ?? '');
+    row.normalized_color = normalizedColorOf(rec);
+    row.row_uid = rowUid;
+    if (rec.issueCode !== undefined || rec.issue_code !== undefined) {
+      row.issue_code = rec.issueCode ?? rec.issue_code ?? null;
+    }
+  }
+
+  // L16 (đã sửa): chỉ set row.payload khi có ít nhất 1 field nghiệp vụ (không ghi đè payload cũ thành {})
+  const payload = {};
+  for (const [k, v] of Object.entries(rec)) {
+    if (META_RECORD_KEYS.has(k) || v === undefined) continue;
+    payload[k] = v;
+  }
+  if (Object.keys(payload).length > 0) {
+    row.payload = payload;
+  }
+  if (extras.includeVersion && extras.version !== undefined) {
+    row.version = extras.version;
+  }
+  return row;
+}
+
+// ---------------------------------------------------------------------------
+// Đọc dữ liệu kk_* phân trang 1000, ném lỗi ngay khi query lỗi (không trả state thiếu)
+// ---------------------------------------------------------------------------
+async function fetchAllRows(client, table, workspaceId, warehouseId) {
+  const rows = [];
+  let pages = 0;
+  for (let from = 0; ; from += PAGE_SIZE) {
+    let q = client
+      .from(table)
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .order('id', { ascending: true })
+      .range(from, from + PAGE_SIZE - 1);
+    if (warehouseId) q = q.eq('warehouse_id', warehouseId);
+    const { data, error } = await q;
+    pages += 1;
+    if (error) throw mapSupabaseError(table, 'select', error);
+    if (!data || data.length === 0) break;
+    rows.push(...data);
+    if (data.length < PAGE_SIZE) break;
+  }
+  return { rows, pages };
+}
+
+function canonicalizeRecords(type, records, workspaceId = '') {
+  const prepared = assignRowUidsByVariant(type, records, workspaceId);
+  const out = new Map();
+  for (const rec of prepared) {
+    const key = kkEntityKey(type, rec);
+    if (!out.has(key)) out.set(key, rec);
+  }
+  return [...out.values()];
+}
+
+export async function loadKkRecords(client, workspaceId, warehouseId = null) {
+  const meta = { counts: {}, pages: {} };
+  const state = {
+    materials: [],
+    bom: [],
+    orders: [],
+    productionOrders: [],
+    productMappings: [],
+    orderMappings: [],
+    chemicalNorms: [],
+    importMeta: {},
+    inventory: {},
+    norms: [],
+    workshopCounts: null,
+    materialIssues: [],
+    __meta: meta,
+  };
+
+  async function loadTable(type) {
+    const table = TABLE_BY_TYPE[type];
+    const { rows, pages } = await fetchAllRows(client, table, workspaceId, warehouseId);
+    meta.counts[type] = rows.length;
+    meta.pages[type] = pages;
+    return rows.map((row) => rowToRecord(table, row));
+  }
+
+  const [
+    materials, bom, orders, productionOrders, productMappings,
+    chemicalNorms, importMetaRows, inventoryRows, norms, workshopCountsRaw, materialIssuesRaw,
+  ] = await Promise.all([
+    loadTable('material'),
+    loadTable('bom'),
+    loadTable('order'),
+    loadTable('production_order'),
+    loadTable('product_mapping'),
+    loadTable('chemical_norm'),
+    loadTable('import_meta'),
+    loadTable('inventory'),
+    loadTable('norm'),
+    loadTable('workshop_count'),
+    loadTable('material_issue'),
+  ]);
+
+  state.materials = materials;
+  state.bom = bom;
+  state.orders = orders;
+  state.productionOrders = productionOrders;
+  state.productMappings = productMappings;
+  state.chemicalNorms = chemicalNorms;
+  state.norms = norms;
+
+  for (const item of importMetaRows) {
+    const taskId = item.taskId || item.metaKey;
+    if (!taskId) continue;
+    state.importMeta[taskId] = item;
+    if (taskId === 'order-mapping') {
+      state.orderMappings = item.orderMappings || [];
+    }
+  }
+
+  for (const item of inventoryRows) {
+    if (item.plant !== undefined && item.catalogNo !== undefined) {
+      state.inventory[inventoryKey(item.plant, item.catalogNo)] = item;
+    }
+  }
+
+  const wcCanonical = canonicalizeRecords('workshop_count', workshopCountsRaw, workspaceId);
+  const miCanonical = canonicalizeRecords('material_issue', materialIssuesRaw, workspaceId);
+  state.materialIssues = miCanonical;
+  if (wcCanonical.length || state.importMeta['workshop-counts']) {
+    state.workshopCounts = {
+      rows: wcCanonical,
+      warnings: state.importMeta['workshop-counts']?.warnings || [],
+      dates: state.importMeta['workshop-counts']?.dates || null,
+    };
+  }
+  meta.counts.workshopCountsCanonical = wcCanonical.length;
+  meta.counts.materialIssuesCanonical = miCanonical.length;
+  return state;
+}
+
+// ---------------------------------------------------------------------------
+// Chặn trùng khóa trong 1 lần lưu
+// ---------------------------------------------------------------------------
+function assertNoDuplicateKeys(table, rows) {
+  const seen = new Set();
+  for (const row of rows) {
+    const k = `${row.workspace_id}|${row.entity_key}`;
+    if (seen.has(k)) {
+      throw new Error(`Trùng khóa trong cùng lần lưu ở ${table}: ${k}`);
+    }
+    seen.add(k);
+  }
+}
+
+function itemsForType(payload, type) {
+  if (type === 'material') return payload?.materials || [];
+  if (type === 'bom') return payload?.bom || [];
+  if (type === 'order') return payload?.orders || [];
+  if (type === 'inventory') {
+    const inv = payload?.inventory;
+    return Array.isArray(inv) ? inv : Object.values(inv || {});
+  }
+  if (type === 'norm') return payload?.norms || [];
+  if (type === 'production_order') return payload?.productionOrders || [];
+  if (type === 'product_mapping') return payload?.productMappings || [];
+  if (type === 'chemical_norm') return payload?.chemicalNorms || [];
+  if (type === 'import_meta') {
+    const meta = payload?.importMeta;
+    return Array.isArray(meta) ? meta : Object.values(meta || {});
+  }
+  if (type === 'workshop_count') {
+    const wc = payload?.workshopCounts;
+    return Array.isArray(wc) ? wc : (wc?.rows || []);
+  }
+  if (type === 'material_issue') return payload?.materialIssues || [];
+  return [];
+}
+
+async function upsertChunk(client, table, chunk, workspaceId) {
+  const toUpdate = [];
+  const toInsert = [];
+
+  for (const rec of chunk) {
+    const v = rec.version;
+    if (Number.isInteger(v) && v >= 1) {
+      // Không gửi version trong body UPDATE (trigger kk_bump_version tự tăng OLD.version + 1)
+      const row = recordToRow(table, workspaceId, rec, { includeVersion: false });
+      toUpdate.push({ row, rec, expectedVersion: v });
+    } else {
+      const row = recordToRow(table, workspaceId, rec, { includeVersion: true, version: 1 });
+      toInsert.push({ row, rec });
+    }
+  }
+
+  const results = [];
+
+  for (const { row, expectedVersion } of toUpdate) {
+    const { data, error } = await client
+      .from(table)
+      .update(row)
+      .eq('workspace_id', workspaceId)
+      .eq('entity_key', row.entity_key)
+      .eq('version', expectedVersion)
+      .select('id,version,entity_key');
+    const mapped = mapSupabaseError(table, 'update', error);
+    if (mapped) throw mapped;
+    if (!data || data.length === 0) {
+      let actual = null;
+      try {
+        const { data: current } = await client
+          .from(table)
+          .select('version')
+          .eq('workspace_id', workspaceId)
+          .eq('entity_key', row.entity_key)
+          .maybeSingle();
+        actual = current?.version ?? null;
+      } catch {
+        // best-effort lookup only
+      }
+      throw new ConflictError(table, row.entity_key, expectedVersion, actual);
+    }
+    results.push({ table, id: data[0].id, entityKey: data[0].entity_key ?? row.entity_key, version: Number(data[0].version), op: 'update' });
+  }
+
+  if (toInsert.length) {
+    const rows = toInsert.map((x) => x.row);
+    const { data, error } = await client.from(table).insert(rows).select('id,version,entity_key');
+    if (error) {
+      if (String(error.code || '') === '23505') {
+        throw new ConflictError(table, rows[0]?.entity_key || 'unknown', 0, null);
+      }
+      throw mapSupabaseError(table, 'insert', error);
+    }
+    for (let i = 0; i < (data || []).length; i += 1) {
+      const d = data[i];
+      results.push({ table, id: d.id, entityKey: d.entity_key ?? rows[i]?.entity_key, version: Number(d.version ?? 1), op: 'insert' });
+    }
+  }
+
+  return results;
+}
+
+export async function saveKkRecords(client, workspaceId, payload, opts = {}) {
+  const changedTypes = Array.isArray(opts.changedTypes) && opts.changedTypes.length
+    ? opts.changedTypes
+    : TYPES;
+  const results = [];
+  const preparedByType = {};
+
+  for (const type of TYPES) {
+    if (!changedTypes.includes(type)) continue;
+    const rawList = itemsForType(payload, type);
+    if (!Array.isArray(rawList) || rawList.length === 0) continue;
+    const table = TABLE_BY_TYPE[type];
+
+    // L12/L15: gán row_uid theo từng biến thể (không theo idx toàn mảng)
+    const prepared = assignRowUidsByVariant(type, rawList, workspaceId);
+    const rowsForCheck = prepared.map((rec) => recordToRow(table, workspaceId, rec, { includeVersion: false }));
+    assertNoDuplicateKeys(table, rowsForCheck);
+
+    const typeResults = [];
+    for (let i = 0; i < prepared.length; i += CHUNK_SIZE) {
+      const chunk = prepared.slice(i, i + CHUNK_SIZE);
+      const res = await upsertChunk(client, table, chunk, workspaceId);
+      typeResults.push(...res);
+      results.push(...res);
+    }
+    preparedByType[type] = { prepared, results: typeResults };
+  }
+
+  return { results, preparedByType, errors: [] };
+}
+
+// Helper chuyên biệt cho vai dinh_muc: chỉ gửi 3 cột được phép trên kk_bom (không chạm payload)
+export async function updateBomAsDinhMuc(client, workspaceId, entityKey, expectedVersion, patch) {
+  const allowed = {};
+  if (patch.rate !== undefined) allowed.rate = Number(patch.rate);
+  if (patch.receivedWarehouseId !== undefined) allowed.received_warehouse_id = patch.receivedWarehouseId;
+  if (patch.congDoan !== undefined) allowed.cong_doan = patch.congDoan;
+  if (Object.keys(allowed).length === 0) {
+    throw new Error('Không có trường hợp lệ để cập nhật định mức BOM (rate / receivedWarehouseId / congDoan).');
+  }
+  const { data, error } = await client
+    .from('kk_bom')
+    .update(allowed)
+    .eq('workspace_id', workspaceId)
+    .eq('entity_key', entityKey)
+    .eq('version', expectedVersion)
+    .select('id,version,entity_key,rate,received_warehouse_id,cong_doan')
+    .maybeSingle();
+  const mapped = mapSupabaseError('kk_bom', 'update', error);
+  if (mapped) throw mapped;
+  if (!data) throw new ConflictError('kk_bom', entityKey, expectedVersion, null);
+  return data;
+}
+
+// ---------------------------------------------------------------------------
+// Vai trò người dùng hiện tại (đọc kk_user_roles qua self_select)
+// ---------------------------------------------------------------------------
+export async function getMyRole(client) {
+  try {
+    const authRes = await client.auth?.getUser?.();
+    const uid = authRes?.data?.user?.id;
+    if (!uid) return { role: null, warehouseIds: [] };
+    const { data, error } = await client
+      .from('kk_user_roles')
+      .select('role,warehouse_ids')
+      .eq('user_id', uid)
+      .maybeSingle();
+    if (error || !data) return { role: null, warehouseIds: [] };
+    return { role: data.role ?? null, warehouseIds: data.warehouse_ids ?? [] };
+  } catch {
+    return { role: null, warehouseIds: [] };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Migrate dự phòng: workspace_records -> kk_* (KHÔNG xóa workspace_records)
+// Đã sửa L13, P7, P8, P10, P12, P13, P18
+// ---------------------------------------------------------------------------
+function isMissingTableError(error) {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '');
+  return MISSING_TABLE_CODES.has(code) || /does not exist|schema cache|404/i.test(msg);
+}
+
+export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
+  const pageSize = opts.pageSize ?? PAGE_SIZE;
+  const typesToRun = Array.isArray(opts.types) && opts.types.length ? opts.types : TYPES;
+  const summary = { entities: {}, errors: [] };
+
+  for (const type of typesToRun) {
+    const table = TABLE_BY_TYPE[type];
+
+    // 1. Đọc legacy workspace_records phân trang
+    const legacy = [];
+    let readFailed = false;
+    for (let from = 0; ; from += pageSize) {
+      const { data, error } = await client
+        .from('workspace_records')
+        .select('entity_key,payload')
+        .eq('workspace_id', workspaceId)
+        .eq('entity_type', type)
+        .order('entity_key', { ascending: true })
+        .range(from, from + pageSize - 1);
+      if (error) {
+        readFailed = true;
+        summary.errors.push({ type, phase: 'read_legacy', code: error.code, error: error.message || String(error) });
+        break;
+      }
+      if (!data || data.length === 0) break;
+      legacy.push(...data);
+      if (data.length < pageSize) break;
+    }
+    if (readFailed) continue;
+
+    if (legacy.length === 0) {
+      summary.entities[type] = { source: 0, uniqueSource: 0, target: 0, done: true, skipped: true };
+      continue;
+    }
+
+    // 2. Map sang record shape thật + gán row_uid ổn định theo biến thể
+    const recs = legacy.map((row) => {
+      const p = row.payload && typeof row.payload === 'object' ? { ...row.payload } : {};
+      return { ...p, workspaceId };
+    });
+    const prepared = assignRowUidsByVariant(type, recs, workspaceId);
+
+    // 3. Đọc kk_* hiện có để lấy version (P18: rowToRecord đã giữ row_uid cho cả material_issue)
+    const existing = new Map();
+    let targetReadFailed = false;
+    for (let from = 0; ; from += pageSize) {
+      const { data, error } = await client
+        .from(table)
+        .select('*')
+        .eq('workspace_id', workspaceId)
+        .order('id', { ascending: true })
+        .range(from, from + pageSize - 1);
+      if (error) {
+        targetReadFailed = true;
+        summary.errors.push({ type, phase: 'read_target', code: error.code, error: error.message || String(error) });
+        break;
+      }
+      if (!data || data.length === 0) break;
+      for (const r of data) {
+        const rec = rowToRecord(table, r);
+        const k = r.entity_key || kkEntityKey(type, rec);
+        existing.set(k, rec);
+      }
+      if (data.length < pageSize) break;
+    }
+    if (targetReadFailed) continue;
+
+    // 4. Khử trùng trong cùng batch nguồn theo kkEntityKey trước khi ghi
+    const uniqueByKey = new Map();
+    for (const rec of prepared) {
+      const k = kkEntityKey(type, rec);
+      if (!uniqueByKey.has(k)) {
+        const cur = existing.get(k);
+        uniqueByKey.set(k, cur ? { ...rec, version: cur.version } : rec);
+      }
+    }
+    const deduped = [...uniqueByKey.values()];
+
+    // 5. Ghi chunk 500
+    for (let i = 0; i < deduped.length; i += CHUNK_SIZE) {
+      const chunk = deduped.slice(i, i + CHUNK_SIZE);
+      try {
+        await upsertChunk(client, table, chunk, workspaceId);
+      } catch (e) {
+        summary.errors.push({ type, phase: 'write', error: e.message || String(e) });
+        break;
+      }
+    }
+
+    // 6. Đếm lại target, đối chiếu uniqueSourceCount (P8)
+    const { count: targetCount, error: ce } = await client
+      .from(table)
+      .select('id', { count: 'exact', head: true })
+      .eq('workspace_id', workspaceId);
+    if (ce) {
+      summary.errors.push({ type, phase: 'count_target', error: ce.message || String(ce) });
+      continue;
+    }
+
+    const uniqueSourceCount = uniqueByKey.size;
+    const done = (targetCount ?? 0) >= uniqueSourceCount;
+
+    // 7. Ghi kk_migration_log (KHÔNG xóa workspace_records)
+    const { error: logErr } = await client
+      .from('kk_migration_log')
+      .upsert(
+        {
+          entity_type: type,
+          workspace_id: workspaceId,
+          source_count: legacy.length,
+          target_count: targetCount ?? 0,
+          done,
+          migrated_at: done ? new Date().toISOString() : null,
+        },
+        { onConflict: 'entity_type,workspace_id' },
+      );
+    if (logErr) {
+      summary.errors.push({ type, phase: 'log', error: logErr.message || String(logErr) });
+    }
+
+    summary.entities[type] = {
+      source: legacy.length,
+      uniqueSource: uniqueSourceCount,
+      target: targetCount ?? 0,
+      done,
+    };
+  }
+
+  return summary;
+}
+
+export async function ensureMigrated(client, workspaceId, opts = {}) {
+  // P12: chỉ he_thong chạy migrate
+  const { role } = opts.role ? { role: opts.role } : await getMyRole(client);
+  if (role !== 'he_thong') {
+    return { skipped: true, reason: 'not_he_thong' };
+  }
+
+  const { data: logs, error: logErr } = await client
+    .from('kk_migration_log')
+    .select('entity_type,done')
+    .eq('workspace_id', workspaceId);
+  if (logErr) return { skipped: true, reason: 'log_read_error', error: logErr.message || String(logErr) };
+
+  const doneSet = new Set((logs || []).filter((r) => r.done).map((r) => r.entity_type));
+  const pending = TYPES.filter((t) => !doneSet.has(t));
+  if (pending.length === 0) return { skipped: true, pending: [] };
+
+  // P10/P13: kiểm tra workspace_records có tồn tại không (bắt cả 42P01 và PGRST205/404)
+  const probe = await client
+    .from('workspace_records')
+    .select('entity_type', { head: true, count: 'exact' })
+    .limit(1);
+  if (isMissingTableError(probe?.error)) {
+    const now = new Date().toISOString();
+    for (const t of pending) {
+      await client.from('kk_migration_log').upsert(
+        {
+          entity_type: t,
+          workspace_id: workspaceId,
+          source_count: 0,
+          target_count: 0,
+          done: true,
+          migrated_at: now,
+        },
+        { onConflict: 'entity_type,workspace_id' },
+      );
+    }
+    return { skipped: true, reason: 'no_legacy_table' };
+  }
+  if (probe?.error) {
+    return { skipped: true, reason: 'legacy_probe_error', error: probe.error.message || String(probe.error) };
+  }
+
+  const summary = await migrateLegacyRecords(client, workspaceId, { ...opts, types: pending });
+  return { skipped: false, pending, summary };
+}
+
+// ---------------------------------------------------------------------------
+// Polling 30 giây — máy khác thấy thay đổi dưới 1 phút
+// Đã sửa L35: fingerprint băm toàn bộ (id, version, updatedAt) của mọi dòng
+// ---------------------------------------------------------------------------
+export function stateFingerprint(state) {
+  const parts = [];
+  for (const k of Object.keys(state || {}).sort()) {
+    if (k === '__meta') continue;
+    const val = state[k];
+    if (Array.isArray(val)) {
+      const sig = val.map((r) => `${r?.id ?? ''}:${r?.row_uid ?? ''}:${r?.version ?? ''}:${r?.updatedAt ?? ''}`).join(',');
+      parts.push(`${k}#${val.length}=${fnv1a64(sig)}`);
+    } else if (k === 'workshopCounts' && val && Array.isArray(val.rows)) {
+      const sig = val.rows.map((r) => `${r?.id ?? ''}:${r?.row_uid ?? ''}:${r?.version ?? ''}:${r?.updatedAt ?? ''}`).join(',');
+      parts.push(`${k}#${val.rows.length}=${fnv1a64(sig)}`);
+    } else if (val && typeof val === 'object') {
+      const entries = Object.keys(val).sort().map((ek) => {
+        const r = val[ek];
+        return `${ek}:${r?.version ?? ''}:${r?.updatedAt ?? ''}`;
+      }).join(',');
+      parts.push(`${k}#${Object.keys(val).length}=${fnv1a64(entries)}`);
+    }
+  }
+  return parts.join('|');
+}
+
+export function startKkPolling(client, workspaceId, warehouseId, onChange, opts = {}) {
+  const baseMs = opts.intervalMs ?? 30000;
+  const maxBackoffMs = opts.maxBackoffMs ?? 300000;
+  let timer = null;
+  let stopped = false;
+  let inFlight = false;
+  let backoff = baseMs;
+  let lastFp = null;
+
+  async function tick() {
+    if (stopped || inFlight) return;
+    inFlight = true;
+    try {
+      const state = await loadKkRecords(client, workspaceId, warehouseId);
+      if (stopped) return;
+      const fp = stateFingerprint(state);
+      const changed = fp !== lastFp;
+      lastFp = fp;
+      backoff = baseMs;
+      if (changed && typeof onChange === 'function') {
+        try { onChange(state, state.__meta); } catch { /* lỗi UI không làm chết poll */ }
+      }
+    } catch (e) {
+      backoff = Math.min(backoff * 2, maxBackoffMs);
+      if (typeof opts.onError === 'function') {
+        try { opts.onError(e, { nextBackoffMs: backoff }); } catch { /* ignore */ }
+      }
+    } finally {
+      inFlight = false;
+      if (!stopped) {
+        timer = setTimeout(tick, backoff);
+      }
+    }
+  }
+
+  timer = setTimeout(tick, 0);
+
+  return {
+    stop() {
+      stopped = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+    get stopped() { return stopped; },
+  };
 }

@@ -9,10 +9,14 @@ import { PLANTS, WAREHOUSES, VARIANCE_TOLERANCE, detectProgressAnomalies, format
 import { createTaskWorkbook, importTaskWorkbook, taskFilename } from './lib/task-workbooks.js';
 import { loadLocalState, saveLocalState } from './lib/local-db.js';
 import { supabase, cloudMode } from './lib/supabase.js';
-import { ensureWorkspace, loadWorkspaceRecords, saveWorkspaceRecords } from './lib/cloud.js';
+import { ensureMigrated, ensureWorkspace, friendlyErrorMessage, getMyRole, loadKkRecords, loadWorkspaceRecords, saveKkRecords, saveWorkspaceRecords, startKkPolling } from './lib/cloud.js';
+import { SNAPSHOT_DISCLAIMER, isCountEditable, listSnapshots, lockedMessage } from './lib/snapshot.js';
 import { applyManualCount, calculateInventorySnapshot, readIssuedWorkbook, createIssuedTemplate, createSnapshotWorkbook, readCountWorkbook, readWorkshopCounts, createCountTemplate, compareSnapshotCounts, mergeRowsByMaterialName, readMaterialIssueWorkbook, readBomDemandWorkbook, buildStageExplanationRows, classifyWarehouseIssues } from './lib/inventory-snapshot.js';
 import { fetchRealDataBundle } from './lib/real-data.js';
 import { readWorkshopWipReport, reconcileWorkshopWip, createWipReconcileWorkbook } from './lib/wip-reconcile.js';
+
+const USE_KK_SCHEMA = import.meta.env.VITE_KK_SCHEMA === 'true';
+const DEFAULT_KK_WORKSPACE_ID = import.meta.env.VITE_KK_WORKSPACE_ID?.trim() || 'tvs-default';
 
 const emptyData = () => ({ materials: [], bom: [], orders: [], productionOrders: [], productMappings: [], orderMappings: [], chemicalNorms: [], importMeta: {}, inventory: {}, norms: [], workshopCounts: null, materialIssues: [], workshopWipReports: [], confirmedWip: null });
 const navItems = [
@@ -79,6 +83,8 @@ function App() {
   const [selectedWarehouse, setSelectedWarehouse] = useState('HOA_MAU_LAF');
   const [session, setSession] = useState(null);
   const [workspaceId, setWorkspaceId] = useState(null);
+  const [activeSnapshot, setActiveSnapshot] = useState(null);
+  const [userRole, setUserRole] = useState(null);
   const [cloudLoading, setCloudLoading] = useState(cloudMode);
   const [saving, setSaving] = useState(false);
   const [loginError, setLoginError] = useState('');
@@ -164,17 +170,49 @@ function App() {
     if (!user || !supabase) return;
     setCloudLoading(true);
     try {
-      const workspace = await ensureWorkspace(supabase);
-      const cloudData = await loadWorkspaceRecords(supabase, workspace);
-      setWorkspaceId(workspace);
-      setData({ ...emptyData(), ...cloudData });
-      setLoginError('');
+      if (USE_KK_SCHEMA) {
+        const { role } = await getMyRole(supabase);
+        setUserRole(role);
+        if (!role) {
+          throw new Error('Tài khoản chưa được quản trị viên gán vai trò trong kk_user_roles.');
+        }
+        const workspace = DEFAULT_KK_WORKSPACE_ID;
+        if (role === 'he_thong') {
+          await ensureMigrated(supabase, workspace, { role }).catch(() => {});
+        }
+        const cloudData = await loadKkRecords(supabase, workspace);
+        const snaps = await listSnapshots(supabase, workspace).catch(() => []);
+        setActiveSnapshot(snaps[0] || null);
+        setWorkspaceId(workspace);
+        setData({ ...emptyData(), ...cloudData });
+        setLoginError('');
+      } else {
+        const workspace = await ensureWorkspace(supabase);
+        const cloudData = await loadWorkspaceRecords(supabase, workspace);
+        setWorkspaceId(workspace);
+        setData({ ...emptyData(), ...cloudData });
+        setLoginError('');
+      }
     } catch (error) {
-      setLoginError(error.message || 'Không tải được dữ liệu dùng chung.');
+      setLoginError(friendlyErrorMessage(error));
     } finally {
       setCloudLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (!USE_KK_SCHEMA || !supabase || !session?.user || !workspaceId) return undefined;
+    const handle = startKkPolling(
+      supabase,
+      workspaceId,
+      null,
+      (cloudData) => {
+        setData((prev) => ({ ...emptyData(), ...cloudData, workshopWipReports: prev.workshopWipReports, confirmedWip: prev.confirmedWip }));
+      },
+      { intervalMs: 30000, maxBackoffMs: 300000 },
+    );
+    return () => handle.stop();
+  }, [session?.user, workspaceId]);
 
   useEffect(() => {
     if (!supabase) return undefined;
@@ -190,6 +228,8 @@ function App() {
       if (newSession?.user) window.setTimeout(() => hydrateCloud(newSession.user), 0);
       else {
         setWorkspaceId(null);
+        setActiveSnapshot(null);
+        setUserRole(null);
         setData(emptyData());
         setCloudLoading(false);
       }
@@ -220,11 +260,17 @@ function App() {
     if (!session?.user || !workspaceId) return false;
     setSaving(true);
     try {
-      await saveWorkspaceRecords(supabase, workspaceId, session.user.id, next, changedTypes);
-      setData(next);
+      if (USE_KK_SCHEMA) {
+        await saveKkRecords(supabase, workspaceId, next, { changedTypes });
+        const refreshed = await loadKkRecords(supabase, workspaceId);
+        setData({ ...emptyData(), ...refreshed });
+      } else {
+        await saveWorkspaceRecords(supabase, workspaceId, session.user.id, next, changedTypes);
+        setData(next);
+      }
       return true;
     } catch (error) {
-      notify(`Chưa đồng bộ được: ${error.message || 'lỗi kết nối'}`);
+      notify(friendlyErrorMessage(error));
       return false;
     } finally {
       setSaving(false);
@@ -449,10 +495,19 @@ function App() {
     if (!supabase || !workspaceId) return;
     setCloudLoading(true);
     try {
-      setData(await loadWorkspaceRecords(supabase, workspaceId));
+      if (USE_KK_SCHEMA) {
+        const [cloudData, snaps] = await Promise.all([
+          loadKkRecords(supabase, workspaceId),
+          listSnapshots(supabase, workspaceId).catch(() => []),
+        ]);
+        setData({ ...emptyData(), ...cloudData });
+        setActiveSnapshot(snaps[0] || null);
+      } else {
+        setData(await loadWorkspaceRecords(supabase, workspaceId));
+      }
       notify('Đã tải lại dữ liệu dùng chung.');
     } catch (error) {
-      notify(error.message || 'Không tải được dữ liệu.');
+      notify(friendlyErrorMessage(error));
     } finally {
       setCloudLoading(false);
     }
@@ -591,7 +646,7 @@ function App() {
           {page === 'overview' && <Dashboard data={data} setPage={setPageSafe} onOpenWarehouse={openWarehouseSnapshot} />}
           {page === 'guide' && <GuidePage data={data} setPage={setPageSafe} onOpenWarehouse={openWarehouseSnapshot} />}
           {page === 'orders' && <OrdersPage data={data} onAdd={() => setModal('order')} onProgress={updateOrderProgress} />}
-          {page === 'snapshot' && <SnapshotPage data={data} selectedWarehouse={selectedWarehouse} setWarehouse={setSelectedWarehouse} onSaveCounts={saveWorkshopCounts} onSaveMaterialIssues={saveMaterialIssues} onSaveBomDemand={saveBomDemand} onOpenReconcile={() => setPageSafe('wip-reconcile')} />}
+          {page === 'snapshot' && <SnapshotPage data={data} selectedWarehouse={selectedWarehouse} setWarehouse={setSelectedWarehouse} onSaveCounts={saveWorkshopCounts} onSaveMaterialIssues={saveMaterialIssues} onSaveBomDemand={saveBomDemand} onOpenReconcile={() => setPageSafe('wip-reconcile')} activeSnapshot={activeSnapshot} userRole={userRole} />}
           {page === 'wip-reconcile' && <WipReconcilePage data={data} onImportReport={saveWorkshopWipReports} onSaveConfirmed={saveConfirmedWip} onOpenWarehouse={openWarehouseSnapshot} />}
           {page === 'catalog' && <CatalogPage data={data} tab={catalogTab} setTab={setCatalogTab} onAddMaterial={() => setModal('material')} onAddBom={() => setModal('bom')} />}
           {page === 'norms' && <NormsPage data={data} onAdd={() => setModal('norm')} />}
@@ -1178,7 +1233,7 @@ function InventoryPage({ data, rows, selectedPlant, setPlant, onUpdate }) {
   </>;
 }
 
-function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onSaveMaterialIssues, onSaveBomDemand, onOpenReconcile }) {
+function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onSaveMaterialIssues, onSaveBomDemand, onOpenReconcile, activeSnapshot = null, userRole = null }) {
   const localNow = () => { const d = new Date(); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
   const [asOf, setAsOf] = useState(localNow);
   const [mode, setMode] = useState('planned');
@@ -1192,6 +1247,8 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
   const [snapshotTab, setSnapshotTab] = useState('summary');
   const [countFilter, setCountFilter] = useState('Tất cả');
   const [groupByName, setGroupByName] = useState(true);
+  const countEditable = isCountEditable(activeSnapshot) && userRole !== 'viewer' && userRole !== 'dinh_muc';
+  const lockNotice = lockedMessage(activeSnapshot);
 
   const countRows = customCounts?.rows || data.workshopCounts?.rows || [];
   const countFile = customCounts?.file || (data.workshopCounts?.rows?.length ? 'Mau_01_Thong_Ke_Xuong_Doi_Chieu_Kiem_Ke.xlsx' : '');
@@ -1219,11 +1276,12 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
   const selectedWarehouseInfo = WAREHOUSES.find(w => w.id === selectedWarehouse);
   const download = (bytes, name) => { const u=URL.createObjectURL(new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'})); const a=document.createElement('a'); a.href=u; a.download=name; a.click(); setTimeout(()=>URL.revokeObjectURL(u),1000); };
   const importIssued = async (file) => { try { const rows=await readIssuedWorkbook(file); setIssuedRows(rows); setIssuedFile(file.name); setError(''); } catch(e) { setIssuedRows([]); setIssuedFile(''); setError(e.message || 'Không đọc được file số đôi đã lĩnh.'); } };
-  const importCount = async (file) => { try { const rows=await readCountWorkbook(file); const payload = { rows, warnings: [], dates: null }; setCustomCounts({ rows, file: file.name, notes: null }); if (onSaveCounts) await onSaveCounts(payload); setError(''); } catch(e) { setError(e.message || 'Không đọc được file kiểm đếm.');} };
-  const importWorkshopCounts = async (file) => { try { const result=await readWorkshopCounts(file); setCustomCounts({ rows: result.rows, file: file.name, notes: result }); if (onSaveCounts) await onSaveCounts(result); setError(''); } catch(e) { setError(e.message || 'Không đọc được workbook thống kê.');} };
+  const importCount = async (file) => { if (!countEditable) { setError(lockNotice || 'Tài khoản của bạn không có quyền ghi số đếm.'); return; } try { const rows=await readCountWorkbook(file); const payload = { rows, warnings: [], dates: null }; setCustomCounts({ rows, file: file.name, notes: null }); if (onSaveCounts) await onSaveCounts(payload); setError(''); } catch(e) { setError(e.message || 'Không đọc được file kiểm đếm.');} };
+  const importWorkshopCounts = async (file) => { if (!countEditable) { setError(lockNotice || 'Tài khoản của bạn không có quyền ghi số đếm.'); return; } try { const result=await readWorkshopCounts(file); setCustomCounts({ rows: result.rows, file: file.name, notes: result }); if (onSaveCounts) await onSaveCounts(result); setError(''); } catch(e) { setError(e.message || 'Không đọc được workbook thống kê.');} };
   const importMaterialIssues = async (file) => { try { const result=await readMaterialIssueWorkbook(file); if (onSaveMaterialIssues) await onSaveMaterialIssues(result.rows, file.name); setError(''); } catch(e) { setError(e.message || 'Không đọc được file thực xuất kho tổng.'); } };
   const importBomDemand = async (file) => { try { const result=await readBomDemandWorkbook(file, { workshopCounts: data.workshopCounts?.rows || [], materialIssues, materials: data.materials || [] }); if (onSaveBomDemand) await onSaveBomDemand(result.rows, file.name); setError(''); } catch(e) { setError(e.message || 'Không đọc được file DM nhu cầu theo BOM.'); } };
   const updateManualCount = async (row, rawValue) => {
+    if (!countEditable) { setError(lockNotice || 'Tài khoản của bạn không có quyền ghi số đếm.'); return; }
     const res = applyManualCount(countRows, selectedWarehouse, row, rawValue);
     if (res.error) { setError(res.error); return; }
     if (res.ignore) return;
@@ -1232,9 +1290,11 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
     if (customCounts) setCustomCounts({ ...customCounts, rows: res.rows });
     if (onSaveCounts) await onSaveCounts(nextPayload);
   };
-  const exportResult = async () => { try { const effectiveModeLabel = data.confirmedWip?.active && mode !== 'issued' ? `Số dở dang đã chốt LAF/LVF (${data.confirmedWip.confirmedAt ? new Date(data.confirmedWip.confirmedAt).toLocaleString('vi-VN') : ''})` : labels[mode]; const bytes=await createSnapshotWorkbook(calc,{asOf,warehouse:selectedWarehouseInfo?.name,warehouseId:selectedWarehouse,modeLabel:effectiveModeLabel,groupByName,timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,progressSource:data.importMeta?.['production-orders']?.sourceFile || '',normSource:data.importMeta?.['chemical-norms:' + selectedWarehouse]?.sourceFile || 'BOM hoặc nguồn chưa ghi tên',issuedSource:issuedFile,countSource:countFile + (countNotes ? ' | ' + Object.values(countNotes.dates).join(' | ') + ' | Lưu ý: mốc đếm có thể khác mốc tiến độ; đối chiếu chỉ tạm tính.' : ''),comparison: comparison ? displaySummary : null,summaryRows: displaySummary,productionOrders:data.productionOrders || [],materialIssues,lvfStage}); download(bytes,`Ton_kiem_ke_${selectedWarehouse}.xlsx`); setError(''); } catch(e) {setError(e.message || 'Không xuất được file.');} };
+  const exportResult = async () => { try { const effectiveModeLabel = data.confirmedWip?.active && mode !== 'issued' ? `Số dở dang đã chốt LAF/LVF (${data.confirmedWip.confirmedAt ? new Date(data.confirmedWip.confirmedAt).toLocaleString('vi-VN') : ''})` : labels[mode]; const bytes=await createSnapshotWorkbook(calc,{disclaimer:SNAPSHOT_DISCLAIMER,asOf,warehouse:selectedWarehouseInfo?.name,warehouseId:selectedWarehouse,modeLabel:effectiveModeLabel,groupByName,timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,progressSource:data.importMeta?.['production-orders']?.sourceFile || '',normSource:data.importMeta?.['chemical-norms:' + selectedWarehouse]?.sourceFile || 'BOM hoặc nguồn chưa ghi tên',issuedSource:issuedFile,countSource:countFile + (countNotes ? ' | ' + Object.values(countNotes.dates).join(' | ') + ' | Lưu ý: mốc đếm có thể khác mốc tiến độ; đối chiếu chỉ tạm tính.' : ''),comparison: comparison ? displaySummary : null,summaryRows: displaySummary,productionOrders:data.productionOrders || [],materialIssues,lvfStage}); download(bytes,`Ton_kiem_ke_${selectedWarehouse}.xlsx`); setError(''); } catch(e) {setError(e.message || 'Không xuất được file.');} };
   return <>
     <div className="page-heading"><div><div className="eyebrow">KIỂM KÊ <span>•</span> THEO ĐƠN DỞ DANG 4 KHO</div><h1>Tồn lý thuyết theo định mức</h1><p>Chặt (S − U) → Kho xưởng LAF & Hóa mẫu LAF · May/Gò (S − V/W) → Kho xưởng LVF & Hóa mẫu LVF.</p></div><button className="button button-secondary" disabled={!calc.ready || !asOf || (mode === 'issued' && !issuedRows.length)} onClick={exportResult}><ArrowDownToLine size={16} /> Xuất kết quả Excel</button></div>
+    <div className="mapping-warning" style={{ marginBottom: 12 }}><CircleAlert size={16}/><span><strong>Nhãn bắt buộc:</strong> {SNAPSHOT_DISCLAIMER}</span></div>
+    {lockNotice && <div className="mapping-warning" style={{ marginBottom: 12 }}><ShieldCheck size={16}/><span>{lockNotice}</span></div>}
     {data.confirmedWip?.active && mode !== 'issued' && (
       <div className="task-guidance" style={{ marginBottom: 12, borderColor: 'var(--accent, #0ea5e9)' }}>
         <ShieldCheck size={18} />
@@ -1252,9 +1312,9 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
       <div className="field-span" style={{display:'flex',flexWrap:'wrap',gap:10,alignItems:'center'}}>
         <label className="button button-secondary button-small upload-control"><Upload size={14}/> Import Thực xuất kho tổng (theo PO)<input type="file" accept=".xlsx,.xlsm" onChange={e=>{const f=e.target.files?.[0]; if(f)importMaterialIssues(f); e.target.value='';}}/></label>
         <label className="button button-secondary button-small upload-control"><Upload size={14}/> Import DM Nhu cầu theo BOM (AE/AF)<input type="file" accept=".xlsx,.xlsm" onChange={e=>{const f=e.target.files?.[0]; if(f)importBomDemand(f); e.target.value='';}}/></label>
-        <label className="button button-secondary button-small upload-control"><Upload size={14}/> Nhập kiểm đếm (file mẫu)<input type="file" accept=".xlsx" onChange={e=>{const f=e.target.files?.[0]; if(f)importCount(f); e.target.value='';}}/></label>
+        <label className="button button-secondary button-small upload-control"><Upload size={14}/> Nhập kiểm đếm (file mẫu)<input type="file" accept=".xlsx" disabled={!countEditable} onChange={e=>{const f=e.target.files?.[0]; if(f)importCount(f); e.target.value='';}}/></label>
         <button className="text-button" onClick={async()=>download(await createCountTemplate(),'Mau_Kiem_Dem.xlsx')}>Tải mẫu</button>
-        <label className="button button-secondary button-small upload-control"><Upload size={14}/> Nhập đếm từ workbook thống kê 4 kho<input type="file" accept=".xlsx,.xlsm" onChange={e=>{const f=e.target.files?.[0]; if(f)importWorkshopCounts(f); e.target.value='';}}/></label>
+        <label className="button button-secondary button-small upload-control"><Upload size={14}/> Nhập đếm từ workbook thống kê 4 kho<input type="file" accept=".xlsx,.xlsm" disabled={!countEditable} onChange={e=>{const f=e.target.files?.[0]; if(f)importWorkshopCounts(f); e.target.value='';}}/></label>
         <span className="helper-label">{countFile ? `Kiểm đếm: ${countFile} (${countRows.length} dòng)` : 'Chưa nạp số đếm thực tế.'}{issueFile ? ` · Kho tổng: ${issueFile} (${materialIssues.length} dòng)` : ''}</span>
       </div>
     </div></section>
@@ -1429,7 +1489,7 @@ function NormModal({ materials, onClose, onSave }) {
 }
 
 function SetupModal({ onClose }) {
-  return <ModalShell title="Kết nối dữ liệu dùng chung" subtitle="Cần một dự án Supabase để nhiều người và nhà máy dùng chung dữ liệu." onClose={onClose}><div className="setup-steps"><div><b>1</b><span>Tạo project Supabase và chạy file <code>supabase/schema.sql</code> trong SQL Editor.</span></div><div><b>2</b><span>Tạo tài khoản người dùng trong Supabase Auth.</span></div><div><b>3</b><span>Thêm biến <code>VITE_SUPABASE_URL</code> và <code>VITE_SUPABASE_ANON_KEY</code> trong Vercel Project Settings.</span></div><div><b>4</b><span>Redeploy. Người đăng nhập đầu tiên sẽ có workspace riêng; dữ liệu được giới hạn bằng RLS.</span></div></div><p className="setup-footnote">Bản đang chạy lưu dữ liệu trong trình duyệt. Chưa nhập dữ liệu thật vào dịch vụ bên thứ ba.</p><div className="modal-actions"><button className="button button-primary" onClick={onClose}>Đã hiểu</button></div></ModalShell>;
+  return <ModalShell title="Kết nối dữ liệu dùng chung" subtitle="Cần một dự án Supabase để nhiều người và nhà máy dùng chung dữ liệu." onClose={onClose}><div className="setup-steps"><div><b>1</b><span>Chạy <code>supabase/supabase-kk-setup.sql</code> rồi <code>supabase/supabase-kk-wave4-snapshots.sql</code> trong SQL Editor (không chạy <code>schema.sql</code> cũ).</span></div><div><b>2</b><span>Tắt đăng ký công khai trong Supabase Auth; tạo tài khoản và gán 7 vai trò trong <code>kk_user_roles</code> theo UUID.</span></div><div><b>3</b><span>Thêm <code>VITE_SUPABASE_URL</code>, <code>VITE_SUPABASE_ANON_KEY</code> (cấm <code>service_role</code>) và <code>VITE_KK_SCHEMA=true</code> trong Vercel Project Settings.</span></div><div><b>4</b><span>Redeploy. Mọi truy cập bị giới hạn bởi RLS FORCE và khóa phiên bản optimistic locking.</span></div></div><p className="setup-footnote">Bản đang chạy lưu dữ liệu trong trình duyệt. Chưa nhập dữ liệu thật vào dịch vụ bên thứ ba.</p><div className="modal-actions"><button className="button button-primary" onClick={onClose}>Đã hiểu</button></div></ModalShell>;
 }
 
 function WipReconcilePage({ data, onImportReport, onSaveConfirmed, onOpenWarehouse }) {
