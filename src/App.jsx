@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity, ArrowDownToLine, ArrowLeftRight, BookOpen, Boxes, Check, ChevronDown,
   CircleAlert, ClipboardCheck, ClipboardList, Cloud, CloudOff, FileSpreadsheet, Filter,
@@ -9,9 +9,9 @@ import { PLANTS, WAREHOUSES, VARIANCE_TOLERANCE, detectProgressAnomalies, format
 import { createTaskWorkbook, importTaskWorkbook, taskFilename } from './lib/task-workbooks.js';
 import { loadLocalState, saveLocalState } from './lib/local-db.js';
 import { supabase, cloudMode } from './lib/supabase.js';
-import { ensureWorkspace, loadWorkspaceRecords, saveWorkspaceRecords } from './lib/cloud.js';
+import { applyAndVerify, headChanged, mergeCountImport, readHead, ensureWorkspace, loadWorkspaceRecords, saveWorkspaceRecords } from './lib/cloud.js';
 import { applyManualCount, calculateInventorySnapshot, readIssuedWorkbook, createIssuedTemplate, createSnapshotWorkbook, readCountWorkbook, readWorkshopCounts, createCountTemplate, compareSnapshotCounts, mergeRowsByMaterialName, readMaterialIssueWorkbook, readBomDemandWorkbook, buildStageExplanationRows, classifyWarehouseIssues } from './lib/inventory-snapshot.js';
-import { fetchRealDataBundle } from './lib/real-data.js';
+import { unpackRealDataBundle } from './lib/real-data.js';
 import { readWorkshopWipReport, reconcileWorkshopWip, createWipReconcileWorkbook } from './lib/wip-reconcile.js';
 
 const emptyData = () => ({ materials: [], bom: [], orders: [], productionOrders: [], productMappings: [], orderMappings: [], chemicalNorms: [], importMeta: {}, inventory: {}, norms: [], workshopCounts: null, materialIssues: [], workshopWipReports: [], confirmedWip: null });
@@ -88,41 +88,15 @@ function App() {
   const [catalogTab, setCatalogTab] = useState('materials');
   const [busyTask, setBusyTask] = useState('');
   const [taskErrors, setTaskErrors] = useState({});
+  const [syncWarning, setSyncWarning] = useState('');
+  const generation = useRef(0);
+  const writing = useRef(false);
 
   useEffect(() => {
     if (cloudMode) return undefined;
     let alive = true;
     loadLocalState(emptyData)
-      .then(async (saved) => {
-        if (!alive) return;
-        const hasAnyData = (saved.productionOrders?.length || 0) > 0 || (saved.materials?.length || 0) > 0;
-        if (hasAnyData) {
-          try {
-            const bundled = await fetchRealDataBundle();
-            const isNewerBundle = bundled.bundleGeneratedAt && bundled.bundleGeneratedAt !== saved.bundleGeneratedAt;
-            const needsMaterialColorUpgrade = saved.materialIssues?.some((m) => m.materialColor === undefined);
-            const hasLegacyDonHangOrders = (saved.orders?.length || 0) > 0 && (saved.productionOrders?.length || 0) > 0;
-            const needsSync = isNewerBundle || !(saved.materialIssues?.length) || !saved.importMeta?.['chemical-norms:LVF'] || needsMaterialColorUpgrade || hasLegacyDonHangOrders;
-            if (alive && needsSync && (bundled.productionOrders?.length || bundled.materialIssues?.length || bundled.chemicalNorms?.length)) {
-              const updated = { ...emptyData(), ...bundled, confirmedWip: saved.confirmedWip || null };
-              await saveLocalState(updated);
-              setData(updated);
-              return;
-            }
-          } catch {}
-          setData(saved);
-          return;
-        }
-        try {
-          const bundled = await fetchRealDataBundle();
-          if (!alive) return;
-          const hydrated = { ...emptyData(), ...bundled };
-          await saveLocalState(hydrated);
-          if (alive) setData(hydrated);
-        } catch {
-          if (alive) setData(saved);
-        }
-      })
+      .then(saved => { if (alive) setData(saved); })
       .finally(() => { if (alive) setLocalLoading(false); });
     return () => { alive = false; };
   }, []);
@@ -134,77 +108,95 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (cloudMode) return undefined;
-    let checking = false;
-    const checkLatestBundle = async () => {
-      if (checking) return;
-      checking = true;
-      try {
-        const bundled = await fetchRealDataBundle();
-        if (bundled.bundleGeneratedAt && bundled.bundleGeneratedAt !== data.bundleGeneratedAt) {
-          const updated = { ...emptyData(), ...bundled, confirmedWip: data.confirmedWip || null };
-          await saveLocalState(updated);
-          setData(updated);
-          notify('Đã tự động đồng bộ dữ liệu mới nhất từ ổ O:.');
-        }
-      } catch {} finally {
-        checking = false;
-      }
-    };
-    const onVisible = () => { if (document.visibilityState === 'visible') checkLatestBundle(); };
-    const timer = window.setInterval(checkLatestBundle, 5 * 60 * 1000);
-    document.addEventListener('visibilitychange', onVisible);
+    if (!supabase) return;
+    let currentUser;
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, next) => {
+      const id = next?.user?.id || null;
+      if (currentUser === id) return;
+      currentUser = id;
+      generation.current++;
+      setSession(next);
+      setWorkspaceId(null);
+      setData(emptyData());
+      setModal('');
+      setCloudLoading(Boolean(id));
+    });
     return () => {
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisible);
+      generation.current++;
+      listener.subscription.unsubscribe();
     };
-  }, [data.bundleGeneratedAt, notify]);
+  }, []);
 
-  const hydrateCloud = useCallback(async (user) => {
-    if (!user || !supabase) return;
+  const refreshCloud = useCallback(async () => {
+    if (!session || writing.current) return;
+    const request = ++generation.current;
     setCloudLoading(true);
     try {
       const workspace = await ensureWorkspace(supabase);
-      const cloudData = await loadWorkspaceRecords(supabase, workspace);
+      const records = await loadWorkspaceRecords(supabase, workspace);
+      if (request !== generation.current) return;
       setWorkspaceId(workspace);
-      setData({ ...emptyData(), ...cloudData });
+      setData(records);
       setLoginError('');
+      setSyncWarning('');
     } catch (error) {
+      if (request !== generation.current) return;
+      setWorkspaceId(null);
+      setData(emptyData());
       setLoginError(error.message || 'Không tải được dữ liệu dùng chung.');
     } finally {
-      setCloudLoading(false);
+      if (request === generation.current) setCloudLoading(false);
     }
-  }, []);
+  }, [session]);
+
+  useEffect(() => { refreshCloud(); }, [refreshCloud]);
 
   useEffect(() => {
-    if (!supabase) return undefined;
+    if (!data.cloud || saving || cloudLoading) return;
     let alive = true;
-    supabase.auth.getSession().then(({ data: result }) => {
-      if (!alive) return;
-      setSession(result.session);
-      if (result.session?.user) hydrateCloud(result.session.user);
-      else setCloudLoading(false);
-    }).catch(() => setCloudLoading(false));
-    const { data: authData } = supabase.auth.onAuthStateChange((_event, newSession) => {
-      setSession(newSession);
-      if (newSession?.user) window.setTimeout(() => hydrateCloud(newSession.user), 0);
-      else {
-        setWorkspaceId(null);
-        setData(emptyData());
-        setCloudLoading(false);
+    let timer;
+    const poll = async () => {
+      try {
+        const latest = await readHead(supabase, workspaceId);
+        if (alive) setSyncWarning(headChanged(data.cloud, latest)
+          ? 'Kỳ, quyền hoặc dữ liệu đã thay đổi. Tải lại trước khi ghi.' : '');
+      } catch (error) {
+        if (alive) setSyncWarning('Không kiểm tra được phiên bản. ' + error.message);
+      } finally {
+        if (alive) timer = setTimeout(poll, 15000);
       }
-    });
-    return () => {
-      alive = false;
-      authData.subscription.unsubscribe();
     };
-  }, [hydrateCloud]);
+    timer = setTimeout(poll, 15000);
+    return () => { alive = false; clearTimeout(timer); };
+  }, [data.cloud, workspaceId, saving, cloudLoading]);
 
   useEffect(() => {
     const openImport = () => setPage('data-entry');
     window.addEventListener('open-import', openImport);
     return () => window.removeEventListener('open-import', openImport);
   }, []);
+
+  const writeCloud = useCallback(async (operation) => {
+    if (syncWarning || writing.current) {
+      notify(syncWarning || 'Có lượt lưu đang xử lý.');
+      return false;
+    }
+    const request = generation.current;
+    writing.current = true;
+    setSaving(true);
+    try {
+      const verified = await operation();
+      if (request !== generation.current) return false;
+      setData(verified);
+      return true;
+    } catch (error) {
+      notify('Chưa xác minh được lượt ghi. ' + (error.message || 'Hãy tải lại.'));
+      return false;
+    } finally {
+      writing.current = false;
+      setSaving(false);
+    }
+  }, [notify, syncWarning]);
 
   const commit = useCallback(async (next, changedTypes = []) => {
     if (!cloudMode) {
@@ -218,18 +210,15 @@ function App() {
       }
     }
     if (!session?.user || !workspaceId) return false;
-    setSaving(true);
-    try {
-      await saveWorkspaceRecords(supabase, workspaceId, session.user.id, next, changedTypes);
-      setData(next);
-      return true;
-    } catch (error) {
-      notify(`Chưa đồng bộ được: ${error.message || 'lỗi kết nối'}`);
-      return false;
-    } finally {
-      setSaving(false);
-    }
-  }, [notify, session, workspaceId]);
+    return writeCloud(() => saveWorkspaceRecords(supabase, workspaceId, session.user.id, next, changedTypes));
+  }, [notify, session, workspaceId, writeCloud]);
+
+  const togglePeriod = async () => {
+    const action = data.cloud.locked ? 'unlock' : 'lock';
+    const reason = window.prompt(data.cloud.locked ? 'Lý do mở khóa kỳ' : 'Lý do chốt và lưu snapshot kỳ');
+    if (!reason?.trim()) return;
+    await writeCloud(() => applyAndVerify(supabase, data.cloud, action, {}, reason.trim()));
+  };
 
   const signIn = async (event) => {
     event.preventDefault();
@@ -313,6 +302,7 @@ function App() {
         next = { ...data, chemicalNorms, importMeta };
         changed = ['chemical_norm', 'import_meta'];
       }
+      if (!count) throw new Error('Chưa có dòng hợp lệ để nhập.');
       const saved = await commit(next, changed);
       if (!saved) return;
       if (taskId.startsWith('chemical-norms:')) notify(`Đã chuẩn hóa ${count} dòng định mức hóa chất cho ${getWarehouseName(imported.warehouseId)}.`);
@@ -436,34 +426,22 @@ function App() {
     const previous = data.inventory[key] || { catalogNo: row.catalogNo, plant: row.plant, received: 0, actual: null };
     const nextEntry = { ...previous, catalogNo: row.catalogNo, plant: row.plant, [field]: value === '' ? null : Number(value) };
     const next = { ...data, inventory: { ...data.inventory, [key]: nextEntry } };
-    await commit(next, ['inventory']);
+    return commit(next, ['inventory']);
   };
 
   const updateOrderProgress = async (order, plant, value) => {
     const progress = { ...(order.progress || {}), [plant]: Number(value) || 0 };
     const nextOrders = data.orders.map((item) => orderKey(item) === orderKey(order) ? { ...item, progress } : item);
-    await commit({ ...data, orders: nextOrders }, ['order']);
+    return commit({ ...data, orders: nextOrders }, ['order']);
   };
 
-  const refreshCloud = async () => {
-    if (!supabase || !workspaceId) return;
-    setCloudLoading(true);
-    try {
-      setData(await loadWorkspaceRecords(supabase, workspaceId));
-      notify('Đã tải lại dữ liệu dùng chung.');
-    } catch (error) {
-      notify(error.message || 'Không tải được dữ liệu.');
-    } finally {
-      setCloudLoading(false);
-    }
-  };
-
-  const loadRealDataset = async () => {
+  const loadRealDataset = async (file) => {
+    if (!file || cloudMode || !window.confirm('Thay nguồn trên thiết bị bằng gói JSON đã chọn?')) return;
     setBusyTask('real-bundle');
     try {
-      const bundled = await fetchRealDataBundle();
-      const next = { ...emptyData(), ...bundled };
-      const saved = await commit(next, ['material', 'bom', 'order', 'inventory', 'norm', 'production_order', 'chemical_norm', 'import_meta']);
+      const bundled = unpackRealDataBundle(JSON.parse(await file.text()));
+      if (!bundled.materials.length || !bundled.productionOrders.length) throw new Error('Gói thiếu dữ liệu.');
+      const saved = await commit({ ...emptyData(), ...bundled, confirmedWip: data.confirmedWip });
       if (saved) notify(`Đã nạp dữ liệu thực tế (${bundled.productionOrders.length} dòng tiến độ, ${bundled.materials.length} vật tư, ${bundled.chemicalNorms.length} định mức hóa chất).`);
     } catch (error) {
       notify(error.message || 'Không nạp được gói dữ liệu thực tế.');
@@ -472,7 +450,15 @@ function App() {
     }
   };
 
-  const saveWorkshopCounts = async (workshopCounts) => {
+  const saveWorkshopCounts = async (workshopCounts, importing = false) => {
+    if (!workshopCounts?.rows?.length) {
+      notify('Cần ít nhất một dòng đếm.');
+      return false;
+    }
+    if (cloudMode && importing) {
+      const rows = mergeCountImport(data.workshopCounts?.rows || [], workshopCounts.rows);
+      workshopCounts = { ...workshopCounts, rows };
+    }
     const next = {
       ...data,
       workshopCounts,
@@ -487,7 +473,8 @@ function App() {
         },
       },
     };
-    await commit(next, ['workshop_count', 'import_meta']);
+    const types = data.cloud && data.cloud.role !== 'he_thong' ? ['workshop_count'] : ['workshop_count', 'import_meta'];
+    return commit(next, types);
   };
 
   const saveMaterialIssues = async (materialIssues, sourceName) => {
@@ -503,6 +490,7 @@ function App() {
   };
 
   const saveBomDemand = async (bomRows, sourceName) => {
+    if (!bomRows.length) throw new Error('Thiếu dữ liệu BOM.');
     const importedWarehouses = new Set(['HOA_MAU_LVF', 'LAF', 'LVF']);
     const kept = (data.chemicalNorms || []).filter((r) => !importedWarehouses.has(r.warehouseId));
     const nextNorms = [...kept, ...bomRows];
@@ -522,21 +510,23 @@ function App() {
   };
 
   const saveWorkshopWipReports = async (rows, sourceName) => {
+    if (!rows.length) throw new Error('Thiếu báo cáo dở dang.');
     const next = {
       ...data,
       workshopWipReports: rows,
       importMeta: {
         ...data.importMeta,
-        'workshop-wip-report': { taskId: 'workshop-wip-report', sourceFile: sourceName, importedAt: new Date().toISOString(), rowCount: rows.length },
+        'workshop-wip-report': { taskId: 'workshop-wip-report', sourceFile: sourceName, importedAt: new Date().toISOString(), rowCount: rows.length, rows },
       },
     };
-    await commit(next, ['import_meta']);
+    if (!await commit(next, ['import_meta'])) return;
     notify(`Đã nạp ${rows.length} dòng báo cáo dở dang thực tế từ ${sourceName}.`);
   };
 
   const saveConfirmedWip = async (confirmedWip) => {
-    const next = { ...data, confirmedWip };
-    await commit(next, ['import_meta']);
+    const meta = { taskId: 'confirmed-wip', value: confirmedWip };
+    const next = { ...data, confirmedWip, importMeta: { ...data.importMeta, [meta.taskId]: meta } };
+    if (!await commit(next, ['import_meta'])) return;
     notify(confirmedWip?.active ? 'Đã chốt số đôi dở dang LAF/LVF và áp dụng tính kiểm kê 4 kho.' : 'Đã hủy áp dụng số chốt; hệ thống quay về tính theo tiến độ ERP.');
   };
 
@@ -545,7 +535,7 @@ function App() {
   if (!cloudMode && localLoading) return <LoadingScreen label="Đang tải dữ liệu kho xưởng" />;
   if (cloudMode && cloudLoading) return <LoadingScreen label="Đang đồng bộ dữ liệu xưởng" />;
   if (cloudMode && !session) return <LoginScreen onSubmit={signIn} error={loginError} />;
-  if (cloudMode && session && !workspaceId && loginError) return <CloudAccessScreen error={loginError} onSignOut={signOut} />;
+  if (cloudMode && session && !workspaceId && loginError) return <CloudAccessScreen error={loginError} onRetry={refreshCloud} onSignOut={signOut} />;
 
   const currentNav = navItems.find((item) => item.id === page) || navItems[0];
   const currentRows = getInventoryRows(data, selectedPlant);
@@ -580,22 +570,35 @@ function App() {
               {cloudMode ? <Cloud size={14} /> : <CloudOff size={14} />}
               {cloudMode ? (saving ? 'Đang lưu' : 'Dữ liệu dùng chung') : 'Chế độ thiết bị'}
             </span>
-            {cloudMode && <button className="icon-button" title="Tải lại dữ liệu" onClick={refreshCloud}><RefreshCw size={17} /></button>}
+            {cloudMode && <button className="icon-button" title="Tải lại dữ liệu" disabled={saving} onClick={refreshCloud}><RefreshCw size={17} /></button>}
             <button className="button button-primary button-small" onClick={() => setPage('data-entry')}><Upload size={15} /> Tác vụ nhập liệu</button>
             {cloudMode && <button className="icon-button" title="Đăng xuất" onClick={signOut}><LogOut size={17} /></button>}
           </div>
         </header>
 
         <div className="page-content">
-          {!cloudMode && <div className="local-notice"><ShieldCheck size={17} /><span><strong>Đồng bộ tự động từ ổ O:.</strong> Nguồn: <code>O:\1 KHOI VAN HANH\BO PHAN KHO\KIEM KE KHO - XUONG</code>{data.bundleGeneratedAt ? ` · Cập nhật: ${new Date(data.bundleGeneratedAt).toLocaleString('vi-VN')}` : ''}.</span><button onClick={loadRealDataset} disabled={busyTask === 'real-bundle'}>{busyTask === 'real-bundle' ? 'Đang đồng bộ...' : 'Đồng bộ mới nhất'}</button></div>}
+          {!cloudMode && <div className="local-notice"><ShieldCheck size={17} />
+            <label>Nạp gói JSON trên thiết bị <input type="file" accept=".json" disabled={Boolean(busyTask)} onChange={e => loadRealDataset(e.target.files?.[0])} /></label>
+          </div>}
+          {data.cloud && <div className="local-notice">
+            <span>Kỳ {data.cloud.period} · {data.cloud.locked ? 'Đã khóa' : 'Đang mở'} · {data.cloud.role} · Phiên bản {data.cloud.revision}</span>
+            {data.cloud.role === 'he_thong' && <button disabled={saving || Boolean(syncWarning)} onClick={togglePeriod}>
+              {data.cloud.locked ? 'Mở khóa kỳ' : 'Chốt và khóa kỳ'}
+            </button>}
+            {syncWarning && <><strong role="alert">{syncWarning}</strong><button onClick={refreshCloud}>Tải lại</button></>}
+          </div>}
           {page === 'overview' && <Dashboard data={data} setPage={setPageSafe} onOpenWarehouse={openWarehouseSnapshot} />}
           {page === 'guide' && <GuidePage data={data} setPage={setPageSafe} onOpenWarehouse={openWarehouseSnapshot} />}
           {page === 'orders' && <OrdersPage data={data} onAdd={() => setModal('order')} onProgress={updateOrderProgress} />}
           {page === 'snapshot' && <SnapshotPage data={data} selectedWarehouse={selectedWarehouse} setWarehouse={setSelectedWarehouse} onSaveCounts={saveWorkshopCounts} onSaveMaterialIssues={saveMaterialIssues} onSaveBomDemand={saveBomDemand} onOpenReconcile={() => setPageSafe('wip-reconcile')} />}
           {page === 'wip-reconcile' && <WipReconcilePage data={data} onImportReport={saveWorkshopWipReports} onSaveConfirmed={saveConfirmedWip} onOpenWarehouse={openWarehouseSnapshot} />}
-          {page === 'catalog' && <CatalogPage data={data} tab={catalogTab} setTab={setCatalogTab} onAddMaterial={() => setModal('material')} onAddBom={() => setModal('bom')} />}
+          {page === 'catalog' && <CatalogPage data={data} tab={catalogTab} setTab={setCatalogTab} onAddMaterial={() => setModal('material')} onAddBom={() => setModal('bom')} onRate={async (line, raw) => {
+            const rate = Number(raw);
+            if (!Number.isFinite(rate) || rate <= 0) return false;
+            return commit({ ...data, bom: mergeRows(data.bom, [{ ...line, rate }], bomKey) }, ['bom']);
+          }} />}
           {page === 'norms' && <NormsPage data={data} onAdd={() => setModal('norm')} />}
-          {page === 'data-entry' && <DataTasksPage data={data} onImport={importTask} onExport={exportTask} onLoadReal={loadRealDataset} busyTask={busyTask} taskErrors={taskErrors} onOpen={(taskId) => {
+          {page === 'data-entry' && <DataTasksPage data={data} onImport={importTask} onExport={exportTask} busyTask={busyTask} taskErrors={taskErrors} onOpen={(taskId) => {
             if (taskId === 'orders' || taskId === 'wip' || taskId === 'production-orders') setPageSafe('orders');
             else if (taskId === 'order-mapping') setPageSafe('orders');
             else if (taskId === 'product-mapping') openWarehouseSnapshot('LAF');
@@ -1023,7 +1026,7 @@ function ReconcileLine({ label, value, icon }) {
   return <div className="reconcile-line"><span className={`reconcile-icon ${icon}`}>{icon === 'receipt' ? '↓' : icon === 'wip' ? '↗' : '◉'}</span><span>{label}</span><strong>{money(value, 1)}</strong></div>;
 }
 
-function DataTasksPage({ data, onImport, onExport, onLoadReal, busyTask, taskErrors, onOpen }) {
+function DataTasksPage({ data, onImport, onExport, busyTask, taskErrors, onOpen }) {
   const latestProductionBatch = data.importMeta?.['production-orders']?.batchId;
   const currentProductionOrders = latestProductionBatch
     ? data.productionOrders.filter((row) => row.batchId === latestProductionBatch)
@@ -1070,17 +1073,21 @@ function DataTasksPage({ data, onImport, onExport, onLoadReal, busyTask, taskErr
     <div className="page-heading"><div><div className="eyebrow">TRUNG TÂM DỮ LIỆU <span>•</span> TÁCH RIÊNG THEO TỪNG TÁC VỤ</div><h1>Tác vụ nhập liệu</h1><p>Mỗi phần dữ liệu có file import, export và biểu mẫu riêng theo cấu trúc workbook.</p></div></div>
     <div className="task-guidance"><FileSpreadsheet size={18} /><span><strong>Không phụ thuộc công thức Excel.</strong> Chỉ nhập các cột đầu vào. Nhu cầu được tính trong ứng dụng; tồn ước tính tại màn hình kiểm kê cũ chưa phải sổ nhập–xuất–tồn.</span></div>
     <div className="panel" style={{padding:20,marginBottom:16}}>
-      <h2>Nạp nhanh dữ liệu thực tế & workbook thống kê kho</h2>
-      <p>Hệ thống đã đóng gói sẵn 5 file từ thư mục <code>DU LIEU THAT</code> (Tiến độ đơn hàng, Định mức Hóa mẫu LAF, Danh mục/Ma trận BOM/Kiểm đếm, Đơn hàng). Bạn có thể nạp lại toàn bộ bất cứ lúc nào hoặc nạp file mới từng phần bên dưới.</p>
+      <h2>Nạp workbook thống kê kho</h2>
+      <p>Nhập danh mục, ma trận BOM và định mức BTP từ cùng một workbook đã kiểm tra.</p>
       <div style={{display:'flex',flexWrap:'wrap',gap:10,alignItems:'center'}}>
-        <button type="button" className="button button-primary" disabled={Boolean(busyTask)} onClick={onLoadReal}><RefreshCw size={14}/>{busyTask === 'real-bundle' ? 'Đang nạp dữ liệu...' : 'Nạp lại dữ liệu thực tế (DU LIEU THAT)'}</button>
-        <label className="button button-secondary upload-control"><Upload size={14}/>Nạp workbook thống kê (.xlsx/.xlsm)<input type="file" accept=".xlsx,.xlsm" disabled={Boolean(busyTask) || cloudMode} onChange={event=>{const f=event.target.files?.[0]; if(f)onImport('workshop-bundle',f); event.target.value='';}}/></label>
+        <label className="button button-secondary upload-control"><Upload size={14}/>Nạp workbook thống kê (.xlsx/.xlsm)<input type="file" accept=".xlsx,.xlsm" disabled={Boolean(busyTask) || Boolean(data.cloud && (data.cloud.locked || data.cloud.role !== 'he_thong'))} onChange={event=>{const f=event.target.files?.[0]; if(f)onImport('workshop-bundle',f); event.target.value='';}}/></label>
       </div>
       {taskErrors['workshop-bundle'] && <div className="task-error">{taskErrors['workshop-bundle']}</div>}
     </div>
     <div className="task-grid">
       {tasks.map((task) => {
         const Icon = task.icon;
+        const role = data.cloud?.role;
+        const allowed = !data.cloud || (!data.cloud.locked && (
+          role === 'he_thong' || (task.id === 'materials' && role === 'thu_mua') ||
+          (task.id.startsWith('inventory:') && task.id.slice(10).toLowerCase() === role)
+        ));
         return <article className="task-card" key={task.id}>
           <div className="task-card-top"><div className={`task-icon ${task.color}`}><Icon size={19} /></div><span className="task-count"><strong>{money(task.count)}</strong> {task.unit}</span></div>
           <h2>{task.title}</h2>
@@ -1088,7 +1095,7 @@ function DataTasksPage({ data, onImport, onExport, onLoadReal, busyTask, taskErr
           <div className="task-source"><FileSpreadsheet size={13} /><span>{task.source}</span></div>
           <div className="task-actions">
             <label className="button button-primary button-small upload-control"><Upload size={14} />{busyTask === task.id ? 'Đang nhập...' : 'Import file'}
-              <input type="file" accept=".xlsx,.xlsm" disabled={Boolean(busyTask)} onChange={(event) => { const file = event.target.files?.[0]; if (file) onImport(task.id, file); event.target.value = ''; }} />
+              <input type="file" accept=".xlsx,.xlsm" disabled={Boolean(busyTask) || !allowed} onChange={(event) => { const file = event.target.files?.[0]; if (file) onImport(task.id, file); event.target.value = ''; }} />
             </label>
             <button className="button button-secondary button-small" onClick={() => onExport(task.id)}><ArrowDownToLine size={14} /> Export dữ liệu</button>
             <button className="task-template-button" onClick={() => onExport(task.id, true)}>Tải mẫu trống</button>
@@ -1139,11 +1146,14 @@ function NumberInput({ value, onSave, className, placeholder = '', min = '0', di
     type="number"
     min={min}
     placeholder={placeholder}
+    step="any"
     title={title}
     disabled={disabled}
     value={draft}
     onChange={(event) => setDraft(event.target.value)}
-    onBlur={() => { if (String(draft) !== String(value ?? '')) onSave(draft); }}
+    onBlur={async () => {
+      if (String(draft) !== String(value ?? '') && await onSave(draft) === false) setDraft(value ?? '');
+    }}
     onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }}
   />;
 }
@@ -1185,7 +1195,7 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
   const [lvfStage, setLvfStage] = useState('both');
   const [issuedRows, setIssuedRows] = useState([]);
   const [issuedFile, setIssuedFile] = useState('');
-  const [customCounts, setCustomCounts] = useState(null);
+  const [countFilename, setCountFilename] = useState('');
   const [error, setError] = useState('');
   const [selected, setSelected] = useState(null);
   const [query, setQuery] = useState('');
@@ -1193,16 +1203,18 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
   const [countFilter, setCountFilter] = useState('Tất cả');
   const [groupByName, setGroupByName] = useState(true);
 
-  const countRows = customCounts?.rows || data.workshopCounts?.rows || [];
-  const countFile = customCounts?.file || (data.workshopCounts?.rows?.length ? 'Mau_01_Thong_Ke_Xuong_Doi_Chieu_Kiem_Ke.xlsx' : '');
-  const countNotes = customCounts?.notes || (data.workshopCounts?.dates ? data.workshopCounts : null);
+  const countRows = data.workshopCounts?.rows || [];
+  const countFile = countFilename || (countRows.length ? 'Số đếm đã lưu' : '');
+  const countNotes = data.workshopCounts?.dates ? data.workshopCounts : null;
+  const warehouseRole = selectedWarehouse.startsWith('HOA_MAU') ? 'hoa_mau' : selectedWarehouse.toLowerCase();
+  const canCount = !data.cloud || (!data.cloud.locked && ['he_thong', warehouseRole].includes(data.cloud.role));
   const materialIssues = data.materialIssues || [];
   const issueFile = data.importMeta?.['material-issues']?.sourceFile || (materialIssues.length ? 'chi tiet vat tu thuc xuat theo so po.xlsx' : '');
 
   const labels = {issued:'Số đôi đã lĩnh theo file', released:'SL phát lệnh (cột T) — giả định đã lĩnh', planned:'SL đơn hàng (cột S) trong TIEN-DO-SX-DONHANG'};
   const progressAnomalies = useMemo(() => detectProgressAnomalies(data.productionOrders || []), [data.productionOrders]);
   const calc = useMemo(() => mode === 'issued' && !issuedRows.length ? {ready:false,rows:[],summary:[],unmapped:[],hasSource:false} : calculateInventorySnapshot(data, selectedWarehouse, {mode,lvfStage,issuedRows}), [data,selectedWarehouse,mode,lvfStage,issuedRows]);
-  const comparison = useMemo(() => (countRows.length || materialIssues.length) ? compareSnapshotCounts(calc, countRows, selectedWarehouse, { materialIssues, lvfStage, productionOrders: data.productionOrders || [] }) : null, [calc,countRows,selectedWarehouse,materialIssues,lvfStage,data.productionOrders]);
+  const comparison = useMemo(() => (data.cloud || countRows.length || materialIssues.length) ? compareSnapshotCounts(calc, countRows, selectedWarehouse, { materialIssues, lvfStage, productionOrders: data.productionOrders || [] }) : null, [data.cloud,calc,countRows,selectedWarehouse,materialIssues,lvfStage,data.productionOrders]);
   const displaySummary = useMemo(() => {
     const base = comparison || calc.summary;
     return groupByName ? mergeRowsByMaterialName(base) : base;
@@ -1219,18 +1231,29 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
   const selectedWarehouseInfo = WAREHOUSES.find(w => w.id === selectedWarehouse);
   const download = (bytes, name) => { const u=URL.createObjectURL(new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'})); const a=document.createElement('a'); a.href=u; a.download=name; a.click(); setTimeout(()=>URL.revokeObjectURL(u),1000); };
   const importIssued = async (file) => { try { const rows=await readIssuedWorkbook(file); setIssuedRows(rows); setIssuedFile(file.name); setError(''); } catch(e) { setIssuedRows([]); setIssuedFile(''); setError(e.message || 'Không đọc được file số đôi đã lĩnh.'); } };
-  const importCount = async (file) => { try { const rows=await readCountWorkbook(file); const payload = { rows, warnings: [], dates: null }; setCustomCounts({ rows, file: file.name, notes: null }); if (onSaveCounts) await onSaveCounts(payload); setError(''); } catch(e) { setError(e.message || 'Không đọc được file kiểm đếm.');} };
-  const importWorkshopCounts = async (file) => { try { const result=await readWorkshopCounts(file); setCustomCounts({ rows: result.rows, file: file.name, notes: result }); if (onSaveCounts) await onSaveCounts(result); setError(''); } catch(e) { setError(e.message || 'Không đọc được workbook thống kê.');} };
+  const importCounts = async (file, workbook) => {
+    try {
+      const result = workbook ? await readWorkshopCounts(file) : { rows: await readCountWorkbook(file), warnings: [], dates: null };
+      if (!await onSaveCounts(result, true)) return;
+      setCountFilename(file.name);
+      setError('');
+    } catch (e) {
+      setError(e.message || 'Không đọc được file kiểm đếm.');
+    }
+  };
   const importMaterialIssues = async (file) => { try { const result=await readMaterialIssueWorkbook(file); if (onSaveMaterialIssues) await onSaveMaterialIssues(result.rows, file.name); setError(''); } catch(e) { setError(e.message || 'Không đọc được file thực xuất kho tổng.'); } };
   const importBomDemand = async (file) => { try { const result=await readBomDemandWorkbook(file, { workshopCounts: data.workshopCounts?.rows || [], materialIssues, materials: data.materials || [] }); if (onSaveBomDemand) await onSaveBomDemand(result.rows, file.name); setError(''); } catch(e) { setError(e.message || 'Không đọc được file DM nhu cầu theo BOM.'); } };
   const updateManualCount = async (row, rawValue) => {
+    if (data.cloud && !String(rawValue).trim()) {
+      setError('Cần nhập số đếm, kể cả khi bằng 0.');
+      return false;
+    }
     const res = applyManualCount(countRows, selectedWarehouse, row, rawValue);
-    if (res.error) { setError(res.error); return; }
-    if (res.ignore) return;
+    if (res.error) { setError(res.error); return false; }
+    if (res.ignore) return false;
     const baseMeta = data.workshopCounts || { warnings: [], dates: null };
     const nextPayload = { ...baseMeta, rows: res.rows };
-    if (customCounts) setCustomCounts({ ...customCounts, rows: res.rows });
-    if (onSaveCounts) await onSaveCounts(nextPayload);
+    return onSaveCounts(nextPayload);
   };
   const exportResult = async () => { try { const effectiveModeLabel = data.confirmedWip?.active && mode !== 'issued' ? `Số dở dang đã chốt LAF/LVF (${data.confirmedWip.confirmedAt ? new Date(data.confirmedWip.confirmedAt).toLocaleString('vi-VN') : ''})` : labels[mode]; const bytes=await createSnapshotWorkbook(calc,{asOf,warehouse:selectedWarehouseInfo?.name,warehouseId:selectedWarehouse,modeLabel:effectiveModeLabel,groupByName,timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,progressSource:data.importMeta?.['production-orders']?.sourceFile || '',normSource:data.importMeta?.['chemical-norms:' + selectedWarehouse]?.sourceFile || 'BOM hoặc nguồn chưa ghi tên',issuedSource:issuedFile,countSource:countFile + (countNotes ? ' | ' + Object.values(countNotes.dates).join(' | ') + ' | Lưu ý: mốc đếm có thể khác mốc tiến độ; đối chiếu chỉ tạm tính.' : ''),comparison: comparison ? displaySummary : null,summaryRows: displaySummary,productionOrders:data.productionOrders || [],materialIssues,lvfStage}); download(bytes,`Ton_kiem_ke_${selectedWarehouse}.xlsx`); setError(''); } catch(e) {setError(e.message || 'Không xuất được file.');} };
   return <>
@@ -1252,9 +1275,9 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
       <div className="field-span" style={{display:'flex',flexWrap:'wrap',gap:10,alignItems:'center'}}>
         <label className="button button-secondary button-small upload-control"><Upload size={14}/> Import Thực xuất kho tổng (theo PO)<input type="file" accept=".xlsx,.xlsm" onChange={e=>{const f=e.target.files?.[0]; if(f)importMaterialIssues(f); e.target.value='';}}/></label>
         <label className="button button-secondary button-small upload-control"><Upload size={14}/> Import DM Nhu cầu theo BOM (AE/AF)<input type="file" accept=".xlsx,.xlsm" onChange={e=>{const f=e.target.files?.[0]; if(f)importBomDemand(f); e.target.value='';}}/></label>
-        <label className="button button-secondary button-small upload-control"><Upload size={14}/> Nhập kiểm đếm (file mẫu)<input type="file" accept=".xlsx" onChange={e=>{const f=e.target.files?.[0]; if(f)importCount(f); e.target.value='';}}/></label>
+        <label className="button button-secondary button-small upload-control"><Upload size={14}/> Nhập kiểm đếm (file mẫu)<input disabled={!canCount} type="file" accept=".xlsx" onChange={e=>{const f=e.target.files?.[0]; if(f)importCounts(f, false); e.target.value='';}}/></label>
         <button className="text-button" onClick={async()=>download(await createCountTemplate(),'Mau_Kiem_Dem.xlsx')}>Tải mẫu</button>
-        <label className="button button-secondary button-small upload-control"><Upload size={14}/> Nhập đếm từ workbook thống kê 4 kho<input type="file" accept=".xlsx,.xlsm" onChange={e=>{const f=e.target.files?.[0]; if(f)importWorkshopCounts(f); e.target.value='';}}/></label>
+        <label className="button button-secondary button-small upload-control"><Upload size={14}/> Nhập đếm từ workbook thống kê 4 kho<input disabled={!canCount} type="file" accept=".xlsx,.xlsm" onChange={e=>{const f=e.target.files?.[0]; if(f)importCounts(f, true); e.target.value='';}}/></label>
         <span className="helper-label">{countFile ? `Kiểm đếm: ${countFile} (${countRows.length} dòng)` : 'Chưa nạp số đếm thực tế.'}{issueFile ? ` · Kho tổng: ${issueFile} (${materialIssues.length} dòng)` : ''}</span>
       </div>
     </div></section>
@@ -1293,7 +1316,7 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
         </div>
       </div>
       {snapshotTab === 'summary' ? (
-        calc.ready && (mode !== 'issued' || issuedRows.length) && rows.length ? <div className="table-scroll"><table><thead><tr><th>MÃ VẬT TƯ / TÊN</th><th>CODE MÀU</th><th>ĐVT</th><th className="numeric">SỐ CHỈ LỆNH</th><th className="numeric">TỒN THEO ĐỊNH MỨC</th>{comparison && <><th className="numeric">ĐÃ LÃNH KHO TỔNG (CL DỞ DANG)</th><th className="numeric">THỰC ĐẾM HIỆN TRƯỜNG</th><th className="numeric">CHÊNH LỆCH</th><th>ĐỐI CHIẾU</th></>}<th>CHI TIẾT</th></tr></thead><tbody>{rows.map(r=><tr key={`${r.materialCode}|${r.materialColor || ''}|${r.unit}`}><td><strong>{r.materialCode}</strong>{r.materialCodes?.length > 1 && <span className="pill-badge" style={{marginLeft:6,fontSize:11,padding:'1px 6px',borderRadius:999,background:'var(--accent-soft, #e0f2fe)',color:'var(--accent, #0369a1)'}}>Gộp {r.materialCodes.length} mã</span>}<small>{r.materialName}</small></td><td>{r.materialColor || '—'}</td><td>{r.unit}</td><td className="numeric">{money(r.orderCount)}</td><td className="numeric strong-cell">{r.quantity == null ? '—' : money(r.quantity,3)}</td>{comparison && <><td className="numeric">{r.issuedFromMain == null ? '—' : money(r.issuedFromMain,3)}</td><td className="numeric"><NumberInput className="cell-input numeric-input count-input" placeholder={r.materialCodes?.length > 1 ? 'Tách theo mã' : 'Nhập tay'} title={r.materialCodes?.length > 1 ? `Dòng gộp ${r.materialCodes.length} mã (${r.materialCodes.join(' / ')}). Bấm "Tách theo mã" để nhập số đếm từng mã.` : ''} disabled={r.materialCodes?.length > 1} value={r.actual ?? ''} onSave={(val)=>updateManualCount(r,val)} /></td><td className={`numeric ${r.variance < -VARIANCE_TOLERANCE ? 'text-danger' : r.variance > VARIANCE_TOLERANCE ? 'text-warning' : ''}`}>{r.variance == null ? '—' : formatVariance(r.variance)}</td><td>{r.comparison}</td></>}<td>{r.details.length ? <button className="text-button" onClick={()=>setSelected(r)}>Theo đơn →</button> : '—'}</td></tr>)}</tbody></table></div> : <EmptyInline text={calc.hasSource ? 'Chưa có dòng kết quả phù hợp. Kiểm tra cơ sở, tiến độ, định mức và dòng cần rà soát.' : 'Chưa có nguồn định mức cho kho này. Kiểm tra tab ChuaGhep hoặc nạp định mức trong Tác vụ nhập liệu.'}/>
+        calc.ready && (mode !== 'issued' || issuedRows.length) && rows.length ? <div className="table-scroll"><table><thead><tr><th>MÃ VẬT TƯ / TÊN</th><th>CODE MÀU</th><th>ĐVT</th><th className="numeric">SỐ CHỈ LỆNH</th><th className="numeric">TỒN THEO ĐỊNH MỨC</th>{comparison && <><th className="numeric">ĐÃ LÃNH KHO TỔNG (CL DỞ DANG)</th><th className="numeric">THỰC ĐẾM HIỆN TRƯỜNG</th><th className="numeric">CHÊNH LỆCH</th><th>ĐỐI CHIẾU</th></>}<th>CHI TIẾT</th></tr></thead><tbody>{rows.map(r=><tr key={`${r.materialCode}|${r.materialColor || ''}|${r.unit}`}><td><strong>{r.materialCode}</strong>{r.materialCodes?.length > 1 && <span className="pill-badge" style={{marginLeft:6,fontSize:11,padding:'1px 6px',borderRadius:999,background:'var(--accent-soft, #e0f2fe)',color:'var(--accent, #0369a1)'}}>Gộp {r.materialCodes.length} mã</span>}<small>{r.materialName}</small></td><td>{r.materialColor || '—'}</td><td>{r.unit}</td><td className="numeric">{money(r.orderCount)}</td><td className="numeric strong-cell">{r.quantity == null ? '—' : money(r.quantity,3)}</td>{comparison && <><td className="numeric">{r.issuedFromMain == null ? '—' : money(r.issuedFromMain,3)}</td><td className="numeric"><NumberInput className="cell-input numeric-input count-input" placeholder={r.materialCodes?.length > 1 ? 'Tách theo mã' : 'Nhập tay'} title={r.materialCodes?.length > 1 ? `Dòng gộp ${r.materialCodes.length} mã (${r.materialCodes.join(' / ')}). Bấm "Tách theo mã" để nhập số đếm từng mã.` : ''} disabled={!canCount || r.materialCodes?.length > 1} value={r.actual ?? ''} onSave={(val)=>updateManualCount(r,val)} /></td><td className={`numeric ${r.variance < -VARIANCE_TOLERANCE ? 'text-danger' : r.variance > VARIANCE_TOLERANCE ? 'text-warning' : ''}`}>{r.variance == null ? '—' : formatVariance(r.variance)}</td><td>{r.comparison}</td></>}<td>{r.details.length ? <button className="text-button" onClick={()=>setSelected(r)}>Theo đơn →</button> : '—'}</td></tr>)}</tbody></table></div> : <EmptyInline text={calc.hasSource ? 'Chưa có dòng kết quả phù hợp. Kiểm tra cơ sở, tiến độ, định mức và dòng cần rà soát.' : 'Chưa có nguồn định mức cho kho này. Kiểm tra tab ChuaGhep hoặc nạp định mức trong Tác vụ nhập liệu.'}/>
       ) : (
         unmappedRows.length ? <div className="table-scroll"><table><thead><tr><th>CHỈ LỆNH</th><th>MÃ HÀNG</th><th>MÀU</th><th>MÃ VẬT TƯ</th><th>LÝ DO CẦN RÀ SOÁT</th></tr></thead><tbody>{unmappedRows.slice(0, 500).map((r, i) => <tr key={i}><td><strong>{r.productionOrder || r.orderNo || '—'}</strong></td><td>{r.model || '—'}</td><td>{r.color || '—'}</td><td>{r.materialCode || '—'}</td><td>{r.reason || '—'}</td></tr>)}</tbody></table>{unmappedRows.length > 500 && <div className="table-footnote"><span>Đang hiển thị 500 / {money(unmappedRows.length)} dòng. Xuất Excel để xem toàn bộ.</span></div>}</div> : <EmptyInline text="Không có dòng nào cần rà soát cho kho này." />
       )}
@@ -1345,7 +1368,11 @@ function RequirementsDetailModal({ row, warehouseName, onClose }) {
   </ModalShell>;
 }
 
-function CatalogPage({ data, tab, setTab, onAddMaterial, onAddBom }) {
+function CatalogPage({ data, tab, setTab, onAddMaterial, onAddBom, onRate }) {
+  const role = data.cloud?.role;
+  const canAddBom = !data.cloud || (!data.cloud.locked && role === 'he_thong');
+  const canAddMaterial = canAddBom || (!data.cloud?.locked && role === 'thu_mua');
+  const canEditRate = !data.cloud?.locked && ['he_thong', 'dinh_muc'].includes(role);
   const [query, setQuery] = useState('');
   const materials = data.materials.filter((row) => `${row.catalogNo} ${row.materialCode} ${row.name} ${row.colorScope}`.toLowerCase().includes(query.toLowerCase()));
   const bom = data.bom.filter((row) => {
@@ -1353,10 +1380,10 @@ function CatalogPage({ data, tab, setTab, onAddMaterial, onAddBom }) {
     return `${row.model} ${row.color} ${row.productKey} ${material?.materialCode} ${material?.name}`.toLowerCase().includes(query.toLowerCase());
   });
   return <>
-    <div className="page-heading"><div><div className="eyebrow">DANH MỤC CHUNG <span>•</span> DÙNG CHO NHIỀU NHÀ MÁY</div><h1>Danh mục & định mức BOM</h1><p>Một vật tư có thể gắn nhiều nhà máy; mã ghép hàng-màu được lưu thành các dòng định mức.</p></div><button className="button button-primary" onClick={tab === 'materials' ? onAddMaterial : onAddBom}><Plus size={16} />{tab === 'materials' ? 'Thêm vật tư' : 'Thêm định mức'}</button></div>
+    <div className="page-heading"><div><div className="eyebrow">DANH MỤC CHUNG <span>•</span> DÙNG CHO NHIỀU NHÀ MÁY</div><h1>Danh mục & định mức BOM</h1><p>Một vật tư có thể gắn nhiều nhà máy; mã ghép hàng-màu được lưu thành các dòng định mức.</p></div><button className="button button-primary" disabled={tab === 'materials' ? !canAddMaterial : !canAddBom} onClick={tab === 'materials' ? onAddMaterial : onAddBom}><Plus size={16} />{tab === 'materials' ? 'Thêm vật tư' : 'Thêm định mức'}</button></div>
     <div className="catalog-summary"><div><Boxes size={18} /><strong>{money(data.materials.length)}</strong><span>mã vật tư</span></div><div><ArrowLeftRight size={18} /><strong>{money(data.bom.length)}</strong><span>dòng BOM</span></div><div><Package size={18} /><strong>{money(new Set(data.bom.map((row) => row.productKey)).size)}</strong><span>mã hàng - màu</span></div><div><Layers3 size={18} /><strong>{money(data.materials.filter((row) => row.plants?.length > 1).length)}</strong><span>vật tư đa nhà máy</span></div></div>
     <section className="panel table-panel page-table-panel"><div className="catalog-toolbar"><div className="subtabs"><button className={tab === 'materials' ? 'active' : ''} onClick={() => setTab('materials')}>Vật tư <span>{money(data.materials.length)}</span></button><button className={tab === 'bom' ? 'active' : ''} onClick={() => setTab('bom')}>Ma trận BOM <span>{money(data.bom.length)}</span></button></div><div className="search-input"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Tìm trong danh mục..." /></div></div>
-      {tab === 'materials' ? (materials.length ? <div className="table-scroll"><table><thead><tr><th>STT</th><th>MÃ VẬT TƯ</th><th>TÊN VẬT TƯ</th><th>NHÀ MÁY SỬ DỤNG</th><th>MÀU / PHẠM VI</th><th>ĐVT ERP</th><th>ĐVT CẤP PHÁT</th></tr></thead><tbody>{materials.map((row) => <tr key={row.catalogNo}><td>{row.catalogNo}</td><td><strong>{row.materialCode}</strong></td><td>{row.name}</td><td><div className="plant-tags">{(row.plants || []).map((plantId) => <PlantTag key={plantId} plantId={plantId} />)}</div></td><td>{row.colorScope || '—'}</td><td>{row.unit || '—'}</td><td>{row.issueUnit || '—'}</td></tr>)}</tbody></table></div> : <EmptyState title="Danh mục đang trống" text="Nhập file thống kê hoặc thêm vật tư mới. Dữ liệu mẫu không được nạp sẵn." action="Thêm vật tư" onAction={onAddMaterial} />) : (bom.length ? <div className="table-scroll"><table><thead><tr><th>MÃ HÀNG - MÀU</th><th>MÃ VẬT TƯ</th><th>TÊN VẬT TƯ</th><th>NHÀ MÁY</th><th className="numeric">ĐỊNH MỨC</th><th>ĐVT</th></tr></thead><tbody>{bom.map((line, index) => { const material = data.materials.find((item) => Number(item.catalogNo) === Number(line.catalogNo)); return <tr key={bomKey(line) + index}><td><strong>{line.productKey}</strong></td><td>{material?.materialCode || line.catalogNo}</td><td>{material?.name || '—'}</td><td>{line.plant ? getPlantName(line.plant) : 'Theo BOM chung'}</td><td className="numeric">{money(line.rate, 4)}</td><td>{material?.unit || '—'}</td></tr>; })}</tbody></table></div> : <EmptyState title="Ma trận BOM đang trống" text="Nhập workbook để nạp định mức theo từng cặp mã hàng - màu sắc." action="Nhập file" onAction={() => window.dispatchEvent(new CustomEvent('open-import'))} />)}
+      {tab === 'materials' ? (materials.length ? <div className="table-scroll"><table><thead><tr><th>STT</th><th>MÃ VẬT TƯ</th><th>TÊN VẬT TƯ</th><th>NHÀ MÁY SỬ DỤNG</th><th>MÀU / PHẠM VI</th><th>ĐVT ERP</th><th>ĐVT CẤP PHÁT</th></tr></thead><tbody>{materials.map((row) => <tr key={row.catalogNo}><td>{row.catalogNo}</td><td><strong>{row.materialCode}</strong></td><td>{row.name}</td><td><div className="plant-tags">{(row.plants || []).map((plantId) => <PlantTag key={plantId} plantId={plantId} />)}</div></td><td>{row.colorScope || '—'}</td><td>{row.unit || '—'}</td><td>{row.issueUnit || '—'}</td></tr>)}</tbody></table></div> : <EmptyState title="Danh mục đang trống" text="Nhập file thống kê hoặc thêm vật tư mới. Dữ liệu mẫu không được nạp sẵn." action={canAddMaterial ? 'Thêm vật tư' : undefined} onAction={onAddMaterial} />) : (bom.length ? <div className="table-scroll"><table><thead><tr><th>MÃ HÀNG - MÀU</th><th>MÃ VẬT TƯ</th><th>TÊN VẬT TƯ</th><th>NHÀ MÁY</th><th className="numeric">ĐỊNH MỨC</th><th>ĐVT</th></tr></thead><tbody>{bom.map((line, index) => { const material = data.materials.find((item) => Number(item.catalogNo) === Number(line.catalogNo)); return <tr key={bomKey(line) + index}><td><strong>{line.productKey}</strong></td><td>{material?.materialCode || line.catalogNo}</td><td>{material?.name || '—'}</td><td>{line.plant ? getPlantName(line.plant) : 'Theo BOM chung'}</td><td className="numeric">{canEditRate ? <NumberInput value={line.rate} className="cell-input numeric-input" onSave={raw => onRate(line, raw)} /> : money(line.rate, 4)}</td><td>{material?.unit || '—'}</td></tr>; })}</tbody></table></div> : <EmptyState title="Ma trận BOM đang trống" text="Nhập workbook để nạp định mức theo từng cặp mã hàng - màu sắc." action="Nhập file" onAction={() => window.dispatchEvent(new CustomEvent('open-import'))} />)}
       <div className="table-footnote"><span>Vật tư dùng chung được gắn đồng thời với từng nhà máy được chọn.</span><span>{tab === 'materials' ? `${materials.length} mã` : `${bom.length} dòng`}</span></div>
     </section>
   </>;
@@ -1389,8 +1416,8 @@ function LoginScreen({ onSubmit, error }) {
   return <div className="login-screen"><div className="login-card"><div className="brand-mark large"><Package size={25} /></div><div className="eyebrow">KHO XƯỞNG · HỆ THỐNG NỘI BỘ</div><h1>Đăng nhập</h1><p>Truy cập dữ liệu dùng chung của Hóa mẫu, LAF và LVF.</p><form onSubmit={onSubmit}><label>Email<input name="email" type="email" autoComplete="username" required placeholder="ten@congty.com" /></label><label>Mật khẩu<input name="password" type="password" autoComplete="current-password" required placeholder="••••••••••" /></label>{error && <div className="login-error">{error}</div>}<button className="button button-primary full-width" type="submit">Đăng nhập hệ thống</button></form><div className="login-note"><ShieldCheck size={15} /> Tài khoản được tạo bởi quản trị Supabase.</div></div></div>;
 }
 
-function CloudAccessScreen({ error, onSignOut }) {
-  return <div className="login-screen"><div className="login-card"><div className="brand-mark large"><ShieldCheck size={25} /></div><div className="eyebrow">KHO XƯỞNG · QUYỀN TRUY CẬP</div><h1>Chưa có workspace</h1><p>{error}</p><p>Hãy nhờ quản trị viên thêm email của bạn vào <code>workspace_members</code>, rồi đăng nhập lại.</p><button className="button button-primary full-width" onClick={onSignOut}>Đăng xuất</button></div></div>;
+function CloudAccessScreen({ error, onRetry, onSignOut }) {
+  return <div className="login-screen"><div className="login-card"><div className="brand-mark large"><ShieldCheck size={25} /></div><div className="eyebrow">KHO XƯỞNG · QUYỀN TRUY CẬP</div><h1>Chưa tải được workspace</h1><p>{error}</p><p>Hãy nhờ quản trị viên kiểm tra quyền trong <code>kk_members</code> và kỳ hiện hành.</p><button className="button button-primary full-width" onClick={onRetry}>Tải lại</button><button className="button button-secondary full-width" onClick={onSignOut}>Đăng xuất</button></div></div>;
 }
 
 function LoadingScreen({ label }) { return <div className="loading-screen"><div className="loader" /><strong>{label}</strong><span>Đang kết nối không gian dữ liệu</span></div>; }
@@ -1429,7 +1456,7 @@ function NormModal({ materials, onClose, onSave }) {
 }
 
 function SetupModal({ onClose }) {
-  return <ModalShell title="Kết nối dữ liệu dùng chung" subtitle="Cần một dự án Supabase để nhiều người và nhà máy dùng chung dữ liệu." onClose={onClose}><div className="setup-steps"><div><b>1</b><span>Tạo project Supabase và chạy file <code>supabase/schema.sql</code> trong SQL Editor.</span></div><div><b>2</b><span>Tạo tài khoản người dùng trong Supabase Auth.</span></div><div><b>3</b><span>Thêm biến <code>VITE_SUPABASE_URL</code> và <code>VITE_SUPABASE_ANON_KEY</code> trong Vercel Project Settings.</span></div><div><b>4</b><span>Redeploy. Người đăng nhập đầu tiên sẽ có workspace riêng; dữ liệu được giới hạn bằng RLS.</span></div></div><p className="setup-footnote">Bản đang chạy lưu dữ liệu trong trình duyệt. Chưa nhập dữ liệu thật vào dịch vụ bên thứ ba.</p><div className="modal-actions"><button className="button button-primary" onClick={onClose}>Đã hiểu</button></div></ModalShell>;
+  return <ModalShell title="Kết nối dữ liệu dùng chung" subtitle="Cần một dự án Supabase để nhiều người và nhà máy dùng chung dữ liệu." onClose={onClose}><div className="setup-steps"><div><b>1</b><span>Trên môi trường cách ly, kiểm thử <code>supabase/schema.sql</code> trong SQL Editor.</span></div><div><b>2</b><span>Tạo tài khoản người dùng trong Supabase Auth.</span></div><div><b>3</b><span>Thêm biến <code>VITE_SUPABASE_URL</code> và <code>VITE_SUPABASE_ANON_KEY</code> trong Vercel Project Settings.</span></div><div><b>4</b><span>Quản trị viên cấp quyền workspace và tạo kỳ trước khi đăng nhập.</span></div></div><p className="setup-footnote">Bản đang chạy lưu dữ liệu trong trình duyệt. Chưa nhập dữ liệu thật vào dịch vụ bên thứ ba.</p><div className="modal-actions"><button className="button button-primary" onClick={onClose}>Đã hiểu</button></div></ModalShell>;
 }
 
 function WipReconcilePage({ data, onImportReport, onSaveConfirmed, onOpenWarehouse }) {
@@ -1816,17 +1843,17 @@ function GuidePage({ data, setPage, onOpenWarehouse }) {
     },
     {
       num: '2',
-      title: 'Tự động đồng bộ từ ổ O: lên Web Online',
-      file: 'F:\\AI\\KIEKEM\\DongBo_DuLieu_O_LenWeb.bat',
-      detail: 'Chạy file DongBo_DuLieu_O_LenWeb.bat trên máy quản trị. Trình theo dõi quét mỗi 30 giây; khi file Excel thay đổi và đã đóng, hệ thống tự build real-data-bundle.json, đẩy GitHub và cập nhật web Vercel.',
+      title: 'Nhập dữ liệu đã kiểm tra',
+      file: 'Tác vụ nhập liệu',
+      detail: 'Chọn đúng tệp cho mỗi tác vụ và đối chiếu số dòng. Gói JSON chỉ dùng trên thiết bị cá nhân.',
       actionLabel: 'Xem Định mức BTP LAF',
       onAction: () => setPage('norms'),
     },
     {
       num: '3',
-      title: 'Web tự nhận dữ liệu mới & đối chiếu 4 kho',
-      file: 'Tự kiểm tra mỗi 5 phút · hoặc bấm "Đồng bộ mới nhất"',
-      detail: 'Khi mở web hoặc quay lại tab trình duyệt, web tự so sánh mốc thời gian dữ liệu và tải bản mới nhất về IndexedDB, giữ tách riêng từng Code màu vật tư và tự gom mã trùng tên.',
+      title: 'Đối chiếu 4 kho',
+      file: 'Tồn theo đơn dở dang',
+      detail: 'Tải lại dữ liệu dùng chung khi có thông báo thay đổi. Kiểm tra mốc đếm và từng mã màu trước khi chốt kỳ.',
       actionLabel: 'Mở Tồn theo đơn dở dang',
       onAction: () => onOpenWarehouse('HOA_MAU_LAF'),
     },
@@ -2070,7 +2097,7 @@ function GuidePage({ data, setPage, onOpenWarehouse }) {
 
     <section className="panel" style={{ padding: 20, marginBottom: 16 }}>
       <div className="panel-heading" style={{ padding: '0 0 14px' }}>
-        <div><h2>4. Quy trình tự động đồng bộ từ ổ O: & đối chiếu 4 kho (4 bước)</h2><p>Cập nhật file trên ổ mạng → Tự đẩy lên Web Online → Kiểm kê & Xuất Excel</p></div>
+        <div><h2>4. Nhập liệu và đối chiếu 4 kho</h2><p>Cập nhật file nguồn → Nhập liệu → Kiểm kê và xuất Excel</p></div>
       </div>
       <div className="guide-steps-grid">
         {steps.map((step) => (

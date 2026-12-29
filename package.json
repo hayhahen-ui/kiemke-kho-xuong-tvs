@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --host 0.0.0.0",
+    "dev": "vite",
     "build": "vite build",
     "build:data": "node scripts/build-real-data.mjs",
     "sync:once": "node scripts/sync-from-drive.mjs --once",

@@ -1,55 +1,47 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import ExcelJS from 'exceljs';
-import { keyFor, loadWorkspaceRecords, saveWorkspaceRecords } from './cloud.js';
+import { keyFor, loadWorkspaceRecords, saveWorkspaceRecords, readHead, headChanged, pages } from './cloud.js';
+import { migrateLegacy } from './migrate.js';
 import { applyManualCount, createCountTemplate, readCountWorkbook, readWorkshopCounts } from './inventory-snapshot.js';
 
-function createMemorySupabase(initialRows = []) {
+function createMemorySupabase(legacy = []) {
   const store = new Map();
-  for (const row of initialRows) {
-    store.set(`${row.workspace_id}|${row.entity_type}|${row.entity_key}`, { ...row });
-  }
+  let revision = 0;
   return {
-    store,
+    store, legacy,
     from(table) {
-      assert.equal(table, 'workspace_records');
+      const filters = {};
       return {
-        select() {
-          const filters = {};
-          const builder = {
-            eq(col, val) { filters[col] = val; return builder; },
-            order() { return builder; },
-            async range(from, to) {
-              const matched = [...store.values()]
-                .filter((r) => Object.entries(filters).every(([c, v]) => r[c] === v))
-                .sort((a, b) => a.entity_type.localeCompare(b.entity_type) || a.entity_key.localeCompare(b.entity_key));
-              return { data: matched.slice(from, to + 1), error: null };
-            },
-          };
-          return builder;
+        select() { return this; },
+        eq(col, val) { filters[col] = val; return this; },
+        order() { return this; },
+        async single() {
+          if (table === 'kk_members') return { data: { role: 'he_thong' } };
+          assert.equal(table, 'kk_periods');
+          return { data: { period_id: 'T1', revision, locked: false } };
         },
-        async upsert(rows) {
-          for (const row of rows) {
-            store.set(`${row.workspace_id}|${row.entity_type}|${row.entity_key}`, { ...row });
-          }
-          return { error: null };
-        },
-        delete() {
-          const filters = {};
-          const builder = {
-            eq(col, val) { filters[col] = val; return builder; },
-            async in(col, vals) {
-              const set = new Set(vals);
-              for (const [k, row] of [...store.entries()]) {
-                const matchEq = Object.entries(filters).every(([c, v]) => row[c] === v);
-                if (matchEq && set.has(row[col])) store.delete(k);
-              }
-              return { error: null };
-            },
-          };
-          return builder;
+        async range(from, to) {
+          const all = table === 'workspace_records' ? legacy : [...store.values()].filter(row => row.table === table);
+          const matched = all.filter(row => Object.entries(filters).every(([key, value]) => row[key] === value));
+          return { data: matched.slice(from, to + 1), count: matched.length };
         },
       };
+    },
+    async rpc(name, params) {
+      assert.equal(name, 'kk_apply');
+      assert.equal(params.p_revision, revision);
+      for (const [type, rows] of Object.entries(params.p_changes)) {
+        for (const row of rows) {
+          const key = [params.p_workspace, type, row.row_uid].join('|');
+          assert.equal(row.version, store.get(key)?.version ?? 0);
+          store.set(key, {
+            ...row, table: 'kk_' + type, workspace_id: params.p_workspace, period_id: params.p_period,
+            version: row.version + 1, active: !row.retire,
+          });
+        }
+      }
+      return { data: ++revision };
     },
   };
 }
@@ -100,7 +92,7 @@ test('keyFor normalizes materialColor case, whitespace, and Vietnamese diacritic
   assert.equal(ia, ib);
 });
 
-test('saveWorkspaceRecords migrates legacy 3-segment workshop_count keys and allows multiple colors without duplicate error', async () => {
+test('migrate preserves legacy 3-segment workshop_count key and subsequent write separates colors', async () => {
   const client = createMemorySupabase([
     {
       workspace_id: 'ws-1',
@@ -110,7 +102,9 @@ test('saveWorkspaceRecords migrates legacy 3-segment workshop_count keys and all
     },
   ]);
 
+  await migrateLegacy(client, 'ws-1', 'T1', 1);
   await saveWorkspaceRecords(client, 'ws-1', 'u-1', {
+    ...await loadWorkspaceRecords(client, 'ws-1'),
     workshopCounts: {
       rows: [
         { warehouseId: 'LAF', materialCode: '003420', unit: 'MÉT', materialColor: '', quantity: 12 },
@@ -121,6 +115,7 @@ test('saveWorkspaceRecords migrates legacy 3-segment workshop_count keys and all
   }, ['workshop_count']);
 
   assert.equal(client.store.has('ws-1|workshop_count|LAF|003420|MÉT'), false);
+  assert.equal(client.legacy[0].payload.quantity, 10);
   assert.equal(client.store.size, 3);
 
   const loaded = await loadWorkspaceRecords(client, 'ws-1');
@@ -131,7 +126,7 @@ test('saveWorkspaceRecords migrates legacy 3-segment workshop_count keys and all
   assert.equal(byColor.get('A0QM'), 90);
 });
 
-test('loadWorkspaceRecords deduplicates coexisting legacy and canonical keys in favor of canonical row', async () => {
+test('migration stops on coexisting legacy and canonical keys before writing', async () => {
   const client = createMemorySupabase([
     {
       workspace_id: 'ws-1',
@@ -153,15 +148,12 @@ test('loadWorkspaceRecords deduplicates coexisting legacy and canonical keys in 
     },
   ]);
 
-  const loaded = await loadWorkspaceRecords(client, 'ws-1');
-  assert.equal(loaded.workshopCounts.rows.length, 2);
-  const r3420 = loaded.workshopCounts.rows.find((r) => r.materialCode === '003420');
-  const r9999 = loaded.workshopCounts.rows.find((r) => r.materialCode === '009999');
-  assert.equal(r3420.quantity, 12);
-  assert.equal(r9999.quantity, 5);
+  await assert.rejects(migrateLegacy(client, 'ws-1', 'T1', 3), /Trùng/);
+  assert.equal(client.store.size, 0);
+  assert.equal(client.legacy.length, 3);
 });
 
-test('saveWorkspaceRecords migrates legacy 5-segment material_issue keys and keeps distinct colors separate', async () => {
+test('migrate preserves legacy 5-segment material_issue keys and keeps distinct colors separate', async () => {
   const client = createMemorySupabase([
     {
       workspace_id: 'ws-1',
@@ -171,7 +163,9 @@ test('saveWorkspaceRecords migrates legacy 5-segment material_issue keys and kee
     },
   ]);
 
+  await migrateLegacy(client, 'ws-1', 'T1', 1);
   await saveWorkspaceRecords(client, 'ws-1', 'u-1', {
+    ...await loadWorkspaceRecords(client, 'ws-1'),
     materialIssues: [
       { warehouseId: 'LAF', po: 'PO-1', stage: 'CHẶT', materialCode: '003420', unit: 'MÉT', materialColor: '', issuedQty: 8 },
       { warehouseId: 'LAF', po: 'PO-1', stage: 'CHẶT', materialCode: '003420', unit: 'MÉT', materialColor: 'AETF', issuedQty: 20 },
@@ -180,6 +174,7 @@ test('saveWorkspaceRecords migrates legacy 5-segment material_issue keys and kee
   }, ['material_issue']);
 
   assert.equal(client.store.has('ws-1|material_issue|LAF|PO-1|CHẶT|003420|MÉT'), false);
+  assert.equal(client.legacy[0].payload.issuedQty, 5);
   assert.equal(client.store.size, 3);
 
   const loaded = await loadWorkspaceRecords(client, 'ws-1');
@@ -227,11 +222,11 @@ test('readWorkshopCounts preserves catalog colors separately and round-trips thr
   assert.deepEqual(aetf.sourceRows, ['3_Kho_Xuong_LAF!M18 (STT 150)']);
 
   const client = createMemorySupabase();
-  await saveWorkspaceRecords(client, 'ws-real', 'u-1', { workshopCounts: parsed }, ['workshop_count']);
+  await saveWorkspaceRecords(client, 'ws-real', 'u-1', { ...await loadWorkspaceRecords(client, 'ws-real'), workshopCounts: parsed }, ['workshop_count']);
   assert.equal(client.store.size, 3);
   assert.equal(client.store.has('ws-real|workshop_count|LAF|008961|mét|BLACK (A0QM)'), true);
   assert.equal(client.store.has('ws-real|workshop_count|LAF|008961|mét|DARK BROWN (AETF)'), true);
-  assert.equal(client.store.has('ws-real|workshop_count|LAF|009474|KÍ|'), true);
+  assert.equal(client.store.has('ws-real|workshop_count|LAF|009474|KÍ|stt:214'), true);
 
   const loaded = await loadWorkspaceRecords(client, 'ws-real');
   assert.equal(loaded.workshopCounts.rows.length, 3);
@@ -300,6 +295,51 @@ test('applyManualCount updates only the matching materialColor variant, blocks m
   assert.match(blocked.error, /gộp 2 mã/);
 
   const client = createMemorySupabase();
-  await saveWorkspaceRecords(client, 'ws-manual', 'u-1', { workshopCounts: { rows: updated.rows } }, ['workshop_count']);
+  await saveWorkspaceRecords(client, 'ws-manual', 'u-1', { ...await loadWorkspaceRecords(client, 'ws-manual'), workshopCounts: { rows: updated.rows } }, ['workshop_count']);
   assert.equal(client.store.size, 2);
+});
+
+test('migration reports a failed transaction and rejects a false success without read-back', async () => {
+  const client = createMemorySupabase([{ workspace_id: 'w', entity_type: 'material', payload: { catalogNo: 2 } }]);
+  client.rpc = async () => ({ error: new Error('write failed') });
+  await assert.rejects(migrateLegacy(client, 'w', 'T1', 1), /write failed/);
+  client.rpc = async () => ({ data: 1 });
+  await assert.rejects(migrateLegacy(client, 'w', 'T1', 1), /phiên bản/);
+  assert.equal(client.store.size, 0);
+});
+
+test('poll uses the period revision for every entity and propagates network errors', async () => {
+  const client = createMemorySupabase();
+  const initial = await loadWorkspaceRecords(client, 'ws');
+  await saveWorkspaceRecords(client, 'ws', 'u', { ...initial, norms: [{ catalogNo: 2, productKey: 'x', size: 3, process: 'A' }] }, ['norm']);
+  const latest = await readHead(client, 'ws');
+  assert.ok(headChanged(initial.cloud, latest));
+  assert.ok(headChanged(latest, { ...latest, role: 'viewer' }));
+  assert.ok(headChanged(latest, { ...latest, period: 'T2' }));
+  client.from = () => { throw new Error('offline'); };
+  await assert.rejects(readHead(client, 'ws'), /offline/);
+});
+
+test('exact pagination handles a low server cap and fails on truncated data', async () => {
+  const data = [1, 2, 3];
+  const rows = await pages(() => ({ range: async from => ({ data: data.slice(from, from + 1), count: 3 }) }));
+  assert.deepEqual(rows, data);
+  await assert.rejects(pages(() => ({ range: async () => ({ data: [], count: 3 }) })), /Số dòng/);
+});
+
+test('manual edit keeps colorless row_uid and refuses to collapse multiple source rows', () => {
+  const item = { row_uid: 'LAF|001|kg|stt:1', warehouseId: 'LAF', materialCode: '001', unit: 'kg', quantity: 5 };
+  const other = { ...item, row_uid: 'LAF|001|kg|stt:2' };
+  assert.notEqual(keyFor('workshop_count', item), keyFor('workshop_count', other));
+  assert.equal(applyManualCount([item], 'LAF', item, '0').rows[0].row_uid, item.row_uid);
+  assert.ok(applyManualCount([item, other], 'LAF', item, '0').error);
+});
+
+test('empty arrays and objects cannot replace cloud data', async () => {
+  const client = createMemorySupabase();
+  const state = await loadWorkspaceRecords(client, 'ws');
+  for (const materials of [[], [{}]]) {
+    await assert.rejects(saveWorkspaceRecords(client, 'ws', 'u', { ...state, materials }, ['material']), /rỗng/);
+  }
+  assert.equal(client.store.size, 0);
 });

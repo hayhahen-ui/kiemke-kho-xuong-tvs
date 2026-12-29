@@ -15,8 +15,8 @@
 - Mã màu đơn hàng được ghép với mã màu BOM từ khóa màu của nguồn định mức Hóa mẫu. Dòng không ghép đủ chỉ lệnh + mã hàng + màu hoặc không có kho nhận sẽ được xuất riêng để rà soát.
 - Có thể bổ sung thủ công bảng **Mapping mã hàng - màu BOM** cho đơn hàng chưa có mã màu ở file định mức. Bảng hỗ trợ ghép theo cặp mã hàng/tên màu nguồn hoặc Mã sản phẩm nguồn.
 - File Export là `.xlsx` theo từng tác vụ. BOM được xuất dạng danh sách dọc, nên số mã hàng-màu không bị giới hạn bởi số cột mẫu. File chỉ chứa dữ liệu đầu vào; không ghi công thức Excel. Nhu cầu, WIP, tồn lý thuyết và chênh lệch được tính trong ứng dụng.
-- Repo không chứa workbook hoặc dữ liệu mẫu. Hãy dùng **Tác vụ nhập liệu** sau khi mở ứng dụng.
-- Chưa kết nối Supabase: dữ liệu lưu trong IndexedDB của trình duyệt hiện tại, chưa dùng chung giữa máy tính/người dùng. IndexedDB được dùng để lưu các nguồn định mức nhiều dòng.
+- Repo có gói dữ liệu cũ trong public. Bản build mới loại thư mục này. Xem [điều kiện an toàn trước vận hành](docs/GO-LIVE.md).
+- Chế độ thiết bị lưu trong IndexedDB. Có thể chọn gói JSON riêng do `npm run build:data` tạo trong private-data.
 
 ## Chạy trên máy
 
@@ -34,24 +34,7 @@ npm run build
 
 ## Bật dữ liệu dùng chung
 
-1. Tạo project Supabase và chạy toàn bộ `supabase/schema.sql` trong SQL Editor.
-2. Tạo tài khoản đầu tiên trong Supabase Auth. Đăng nhập ứng dụng lần đầu sẽ tạo workspace mặc định.
-3. Tạo thêm tài khoản cho nhân viên trong Supabase Auth. Với từng nhân viên, thêm quyền vào workspace bằng SQL, thay hai giá trị UUID:
-
-   ```sql
-   insert into public.workspace_members (workspace_id, user_id, role)
-   select id, 'USER_UUID', 'editor'
-   from public.workspaces
-   where name = 'Kho xưởng 3 nhà máy'
-   limit 1;
-   ```
-
-4. Khai báo `VITE_SUPABASE_URL` và `VITE_SUPABASE_ANON_KEY` trong `.env.local` để chạy local và trong Vercel Project Settings để deploy. Sau đó chạy lại build/deploy.
-5. `workspace_records` bật Row Level Security. Chỉ dùng publishable/anon key ở trình duyệt; không đưa `service_role` key vào `VITE_*` hoặc repo.
-
-## Deploy Vercel
-
-Repo này dùng Vite; Vercel tự phát hiện cấu hình build (`npm run build`) và thư mục output `dist`. Có thể kết nối GitHub repo để tự deploy mỗi lần push `main`, hoặc deploy bằng Vercel CLI.
+Làm theo [quy trình thử Supabase cách ly, di trú và chốt kỳ](docs/GO-LIVE.md). Quản trị viên cấp quyền và tạo kỳ trước khi đăng nhập. Các bản ghi nằm trong 14 bảng kk_* của ứng dụng. Hệ thống kiểm tra thay đổi mỗi 15 giây và yêu cầu tải lại nếu dữ liệu đã cũ.
 
 ## Ghi chú nghiệp vụ
 
@@ -70,4 +53,4 @@ Repo này dùng Vite; Vercel tự phát hiện cấu hình build (`npm run build
 5. Công đoạn: xưởng LAF và Hóa mẫu LAF dùng Chặt; cả xưởng LVF và Hóa mẫu LVF dùng May/Gò. Chế độ tổng hợp chỉ tính dòng định mức có khai báo May hoặc Gò. Dòng chưa có công đoạn được đưa vào cần rà soát; có thể xem May riêng và Gò riêng nhưng không được cộng hai phương án đó khi chưa phân loại vật tư để tránh tính trùng.
 6. Workbook ưu tiên chi tiết BTP theo STT vật tư. Ở màn hình mới, vật tư có BTP LAF được đưa vào danh sách cần rà soát, không tự thay bằng BOM ma trận hoặc cộng chồng. Hiện chưa tính BTP theo size/công đoạn và chưa phân bổ BTP theo chỉ lệnh — cần bổ sung WIP theo size và quy tắc phân bổ đã xác nhận. Các màn hình cũ dùng logic khác, không dùng thay cho màn hình mới.
 
-**Chưa sẵn sàng vận hành online chính thức:** chưa hoàn thiện khóa/snapshot dùng chung, phân quyền cập nhật và xử lý ghi đồng thời; đồng bộ cloud cũ chưa bảo đảm thay thế nguồn sạch. Không triển khai dữ liệu thật công khai trước khi khắc phục, kiểm thử bảo mật và được người phụ trách phê duyệt. Bản thử không bao gồm các tệp dữ liệu riêng tư.
+**Chặn vận hành chính thức** đến khi kiểm tra xong quyền truy cập repo, dữ liệu công khai cũ, đối soát và diễn tập phục hồi theo hướng dẫn go-live.

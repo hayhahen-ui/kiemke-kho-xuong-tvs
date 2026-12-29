@@ -8,7 +8,6 @@ const rootDir = path.resolve(__dirname, '..');
 const watchDir = process.env.DATA_DIR || 'O:\\1 KHOI VAN HANH\\BO PHAN KHO\\KIEM KE KHO - XUONG';
 const logFile = path.join(rootDir, 'sync-from-drive.log');
 const onceMode = process.argv.includes('--once');
-const noDeploy = process.argv.includes('--no-deploy');
 const pollMs = Number(process.env.SYNC_POLL_MS) || 30000;
 
 const WATCHED_FILES = [
@@ -71,22 +70,8 @@ async function performSync(reasonFiles) {
   try {
     log(`Phát hiện cập nhật (${reasonFiles.join(', ')}). Đang build lại real-data-bundle.json từ: ${watchDir}`);
     runCmd('node scripts/build-real-data.mjs');
-    const status = runCmd('git status --porcelain public/real-data-bundle.json');
-    if (!status) {
-      log('Không có thay đổi nội dung trong public/real-data-bundle.json. Bỏ qua push/deploy.');
-      return;
-    }
-    if (noDeploy) {
-      log('Đã build xong public/real-data-bundle.json (--no-deploy).');
-      return;
-    }
-    const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
-    runCmd('git add public/real-data-bundle.json');
-    runCmd(`git commit -m "Auto-sync real data from O: drive (${stamp})"`);
-    runCmd('git push origin main');
-    log('Đã đẩy lên GitHub (origin main). Đang triển khai Vercel production...');
-    runCmd('vercel --prod --yes');
-    log('Đồng bộ & triển khai web online thành công: https://kiemke-kho-xuong-main.vercel.app');
+    log('Đã tạo gói cục bộ trong private-data.');
+    return true;
   } catch (err) {
     log(`LỖI đồng bộ: ${err.stderr?.toString() || err.message || err}`);
   } finally {
@@ -100,8 +85,8 @@ if (!fs.existsSync(watchDir)) {
 }
 
 if (onceMode) {
-  await performSync(['Chạy thủ công --once']);
-  process.exit(0);
+  const success = await performSync(['Chạy thủ công --once']);
+  process.exit(success ? 0 : 1);
 }
 
 let lastState = snapshotFiles();
