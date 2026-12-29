@@ -18,6 +18,9 @@ export const TABLE_BY_TYPE = Object.freeze({
 });
 
 export const TYPES = Object.freeze(Object.keys(TABLE_BY_TYPE));
+// Hai bảng lớn (28.732 + 6.753 dòng trong bundle thật): không polling toàn bảng, chỉ tải lười theo màn/kho.
+export const HEAVY_TYPES = Object.freeze(new Set(['chemical_norm', 'material_issue']));
+export const CORE_TYPES = Object.freeze(TYPES.filter((t) => !HEAVY_TYPES.has(t)));
 
 export const PAYLOAD_TYPE_MAP = Object.freeze({
   materials:        'material',
@@ -93,6 +96,9 @@ export function friendlyErrorMessage(err) {
     return `Tài khoản của bạn không có quyền đọc ${err.table}. Kiểm tra lại workspace và kho được gán.`;
   }
   const msg = err.message || String(err);
+  if (String(err.code || '') === '57014' || /57014|statement timeout|canceling statement due to statement timeout/i.test(msg)) {
+    return 'Truy vấn quá thời gian chờ (57014). Hãy chạy supabase/supabase-kk-perf-indexes.sql trên Supabase để tạo index tối ưu, hoặc lọc theo từng kho.';
+  }
   if (/Trùng khóa/.test(msg)) return msg;
   if (/row_uid bắt buộc/.test(msg)) return msg;
   return `Lỗi lưu dữ liệu: ${msg}`;
@@ -578,25 +584,76 @@ export function samePayload(a, b) {
   return keys.length === Object.keys(b).length && keys.every((k) => Object.hasOwn(b, k) && samePayload(a[k], b[k]));
 }
 
-async function fetchAllRows(client, table, workspaceId, warehouseId) {
+export async function fetchAllRows(client, table, workspaceId, warehouseId, opts = {}) {
+  const pageSize = opts.pageSize ?? PAGE_SIZE;
+  const columns = opts.columns ?? '*';
   const rows = [];
   let pages = 0;
   let total;
+  let lastId = null;
+
   while (true) {
+    const isFirstPage = pages === 0;
+    // Chỉ tính exact count ở trang đầu để tránh quét COUNT(*) lặp lại 29 lần trên kk_chemical_norm.
     let q = client
       .from(table)
-      .select('*', { count: 'exact' })
+      .select(columns, isFirstPage ? { count: 'exact' } : undefined)
       .eq('workspace_id', workspaceId)
-      .order('id', { ascending: true })
-      .range(rows.length, rows.length + PAGE_SIZE - 1);
+      .order('id', { ascending: true });
     if (warehouseId) q = q.eq('warehouse_id', warehouseId);
+
+    const useKeyset = opts.keyset !== false && typeof q.gt === 'function' && typeof q.limit === 'function';
+    if (useKeyset) {
+      if (lastId !== null) q = q.gt('id', lastId);
+      q = q.limit(pageSize);
+    } else {
+      // Fallback tương thích fake client tối thiểu không có .gt()/.limit(): giữ exact count từng trang
+      if (!isFirstPage) {
+        q = client
+          .from(table)
+          .select(columns, { count: 'exact' })
+          .eq('workspace_id', workspaceId)
+          .order('id', { ascending: true });
+        if (warehouseId) q = q.eq('warehouse_id', warehouseId);
+      }
+      q = q.range(rows.length, rows.length + pageSize - 1);
+    }
+
     const { data, count, error } = await q;
     pages += 1;
     if (error) throw mapSupabaseError(table, 'select', error);
     if (!Array.isArray(data)) {
       throw new Error(`${table} select: dữ liệu trả về không phải mảng.`);
     }
-    // Hỗ trợ đầy đủ exact count (bắt cả trường hợp PostgREST max-rows < PAGE_SIZE hoặc count đổi giữa trang)
+
+    if (useKeyset) {
+      if (isFirstPage && Number.isInteger(count)) total = count;
+      rows.push(...data);
+      if (typeof opts.onPageProgress === 'function') {
+        opts.onPageProgress({ table, loaded: rows.length, total: total ?? null, pages });
+      }
+      if (data.length === 0) {
+        if (total !== undefined && rows.length < total) {
+          throw new Error(`${table} select: số dòng thiếu trong lúc tải (${rows.length}/${total}). Cần tải lại.`);
+        }
+        break;
+      }
+      if (total !== undefined && rows.length > total) {
+        throw new Error(`${table} select: số dòng thay đổi trong lúc tải (${rows.length}/${total}). Cần tải lại.`);
+      }
+      const tailId = data[data.length - 1]?.id;
+      if (total !== undefined && rows.length >= total) break;
+      if (tailId === undefined || tailId === null || tailId === lastId) {
+        if (total !== undefined && rows.length < total) {
+          throw new Error(`${table} select: thiếu khóa id để phân trang keyset (${rows.length}/${total}).`);
+        }
+        if (data.length < pageSize) break;
+      }
+      lastId = tailId;
+      continue;
+    }
+
+    // Chế độ range (fake client tối thiểu)
     if (Number.isInteger(count)) {
       if ((total !== undefined && count !== total) || (!data.length && rows.length < count) || rows.length + data.length > count) {
         throw new Error(`${table} select: số dòng thay đổi trong lúc tải (${rows.length + data.length}/${count}). Cần tải lại.`);
@@ -606,12 +663,11 @@ async function fetchAllRows(client, table, workspaceId, warehouseId) {
       if (rows.length >= total) break;
       continue;
     }
-    // Tương thích fake client tối thiểu không trả count
     if (data.length === 0) break;
     rows.push(...data);
-    if (data.length < PAGE_SIZE) break;
+    if (data.length < pageSize) break;
   }
-  return { rows, pages };
+  return { rows, pages, count: total ?? rows.length };
 }
 
 function canonicalizeRecords(type, records, workspaceId = '') {
@@ -624,8 +680,26 @@ function canonicalizeRecords(type, records, workspaceId = '') {
   return [...out.values()];
 }
 
-export async function loadKkRecords(client, workspaceId, warehouseId = null) {
-  const meta = { counts: {}, pages: {} };
+export async function loadKkTableRows(client, workspaceId, type, opts = {}) {
+  const table = TABLE_BY_TYPE[type];
+  if (!table) throw new Error(`Loại dữ liệu không hợp lệ: ${type}`);
+  const warehouseId = opts.warehouseId || null;
+  const { rows, pages, count } = await fetchAllRows(client, table, workspaceId, warehouseId, opts);
+  const mapped = rows.map((row) => rowToRecord(table, row));
+  const finalRows = (type === 'workshop_count' || type === 'material_issue')
+    ? canonicalizeRecords(type, mapped, workspaceId)
+    : mapped;
+  return { type, table, warehouseId, rows: finalRows, rawCount: rows.length, count, pages };
+}
+
+export async function loadKkRecords(client, workspaceId, warehouseId = null, opts = {}) {
+  const excludeSet = new Set(opts.excludeTypes || []);
+  const requestedTypes = Array.isArray(opts.types) && opts.types.length
+    ? opts.types.filter((t) => TABLE_BY_TYPE[t] && !excludeSet.has(t))
+    : TYPES.filter((t) => !excludeSet.has(t));
+  const loadedSet = new Set(requestedTypes);
+
+  const meta = { counts: {}, pages: {}, loadedTypes: [...requestedTypes] };
   const state = {
     materials: [],
     bom: [],
@@ -643,8 +717,9 @@ export async function loadKkRecords(client, workspaceId, warehouseId = null) {
   };
 
   async function loadTable(type) {
+    if (!loadedSet.has(type)) return [];
     const table = TABLE_BY_TYPE[type];
-    const { rows, pages } = await fetchAllRows(client, table, workspaceId, warehouseId);
+    const { rows, pages } = await fetchAllRows(client, table, workspaceId, warehouseId, opts);
     meta.counts[type] = rows.length;
     meta.pages[type] = pages;
     return rows.map((row) => rowToRecord(table, row));
@@ -690,8 +765,12 @@ export async function loadKkRecords(client, workspaceId, warehouseId = null) {
     }
   }
 
-  const wcCanonical = canonicalizeRecords('workshop_count', workshopCountsRaw, workspaceId);
-  const miCanonical = canonicalizeRecords('material_issue', materialIssuesRaw, workspaceId);
+  const wcCanonical = loadedSet.has('workshop_count')
+    ? canonicalizeRecords('workshop_count', workshopCountsRaw, workspaceId)
+    : [];
+  const miCanonical = loadedSet.has('material_issue')
+    ? canonicalizeRecords('material_issue', materialIssuesRaw, workspaceId)
+    : [];
   state.materialIssues = miCanonical;
   if (wcCanonical.length || state.importMeta['workshop-counts']) {
     state.workshopCounts = {
@@ -700,9 +779,17 @@ export async function loadKkRecords(client, workspaceId, warehouseId = null) {
       dates: state.importMeta['workshop-counts']?.dates || null,
     };
   }
-  meta.counts.workshopCountsCanonical = wcCanonical.length;
-  meta.counts.materialIssuesCanonical = miCanonical.length;
+  if (loadedSet.has('workshop_count')) meta.counts.workshopCountsCanonical = wcCanonical.length;
+  if (loadedSet.has('material_issue')) meta.counts.materialIssuesCanonical = miCanonical.length;
   return state;
+}
+
+/**
+ * Tải nhanh 9 bảng lõi (~1.184 dòng), bỏ qua 2 bảng nặng kk_chemical_norm (28.732 dòng)
+ * và kk_material_issue (6.753 dòng) để mở app nhanh và tránh lỗi 57014 statement timeout.
+ */
+export async function loadKkCoreRecords(client, workspaceId, opts = {}) {
+  return loadKkRecords(client, workspaceId, null, { ...opts, types: CORE_TYPES });
 }
 
 // ---------------------------------------------------------------------------
@@ -1576,11 +1663,74 @@ export async function ensureMigrated(client, workspaceId, opts = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Polling 30 giây — máy khác thấy thay đổi dưới 1 phút
-// Đã vá P0-9: fingerprint băm đầy đủ (id, row_uid, version, updatedAt) mọi entity
-//   + dates/warnings của workshopCounts; theo dõi consecutiveErrors/lastError
-//   và KHÔNG nuốt lỗi mạng.
+// Polling 30 giây — bản nhẹ không tải bảng lớn kk_chemical_norm / kk_material_issue
+// - Ưu tiên RPC SECURITY INVOKER kk_workspace_fingerprint (1 round-trip, < 1 KB).
+// - Fallback metadata 1 dòng (updated_at, version — KHÔNG lấy payload, bỏ qua
+//   HEAVY_TYPES trừ khi includeHeavy=true).
+// - Chỉ tải lại đúng bảng lõi có fingerprint thay đổi; bảng nặng chỉ invalidates cache.
 // ---------------------------------------------------------------------------
+const missingFingerprintRpcClients = new WeakSet();
+
+function isMissingRpcError(error) {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '');
+  return code === 'PGRST202' || code === '42883' || /could not find the function|function .* does not exist/i.test(msg);
+}
+
+export async function fetchKkFingerprint(client, workspaceId, opts = {}) {
+  const includeHeavy = Boolean(opts.includeHeavy);
+  const byType = {};
+  const byTable = {};
+
+  const tryRpc = opts.useRpc !== false && typeof client.rpc === 'function' && !missingFingerprintRpcClients.has(client);
+  if (tryRpc) {
+    const { data, error } = await client.rpc('kk_workspace_fingerprint', { p_workspace_id: workspaceId });
+    if (!error && Array.isArray(data)) {
+      const typeByTable = Object.fromEntries(TYPES.map((t) => [TABLE_BY_TYPE[t], t]));
+      for (const row of data) {
+        const tbl = row.table_name;
+        const type = typeByTable[tbl];
+        if (!type) continue;
+        if (!includeHeavy && HEAVY_TYPES.has(type)) continue;
+        const entry = `${row.row_count == null ? '' : Number(row.row_count)}:${row.max_updated_at ?? ''}:${row.max_version ?? ''}`;
+        byTable[tbl] = entry;
+        byType[type] = entry;
+      }
+      const combined = Object.keys(byType).sort().map((t) => `${t}=${byType[t]}`).join('|');
+      return { source: 'rpc', byTable, byType, combined };
+    }
+    if (isMissingRpcError(error)) {
+      missingFingerprintRpcClients.add(client);
+    } else if (error) {
+      throw mapSupabaseError('kk_workspace_fingerprint', 'rpc', error);
+    }
+  }
+
+  // Fallback không tải payload: chỉ đọc 1 dòng (updated_at, version) + count trên bảng lõi
+  // (không đụng kk_chemical_norm / kk_material_issue khi chưa có RPC + index)
+  const targetTypes = opts.includeHeavyInFallback ? TYPES : CORE_TYPES;
+  await Promise.all(targetTypes.map(async (type) => {
+    const tbl = TABLE_BY_TYPE[type];
+    let q = client
+      .from(tbl)
+      .select('updated_at,version', { count: 'exact' })
+      .eq('workspace_id', workspaceId)
+      .order('updated_at', { ascending: false });
+    if (typeof q.limit === 'function') q = q.limit(1);
+    else q = q.range(0, 0);
+    const { data, count, error } = await q;
+    if (error) throw mapSupabaseError(tbl, 'fingerprint', error);
+    const top = Array.isArray(data) ? data[0] : null;
+    const entry = `${Number.isInteger(count) ? count : (data?.length ?? 0)}:${top?.updated_at ?? ''}:${top?.version ?? ''}`;
+    byTable[tbl] = entry;
+    byType[type] = entry;
+  }));
+
+  const combined = Object.keys(byType).sort().map((t) => `${t}=${byType[t]}`).join('|');
+  return { source: 'metadata', byTable, byType, combined };
+}
+
 function hashItemList(list) {
   return list
     .map((r) => `${r?.id ?? ''}:${r?.row_uid ?? ''}:${r?.version ?? ''}:${r?.updatedAt ?? ''}`)
@@ -1611,34 +1761,82 @@ export function stateFingerprint(state) {
 export function startKkPolling(client, workspaceId, warehouseId, onChange, opts = {}) {
   const baseMs = opts.intervalMs ?? 30000;
   const maxBackoffMs = opts.maxBackoffMs ?? 300000;
+  const lightweight = Boolean(opts.lightweight);
+  const skipInitialTick = Boolean(opts.skipInitialTick);
   let timer = null;
   let stopped = false;
   let inFlight = false;
   let backoff = baseMs;
-  let lastFp = null;
+  let lastFp = opts.initialFingerprint?.combined ?? null;
+  let lastFpByType = opts.initialFingerprint?.byType ? { ...opts.initialFingerprint.byType } : null;
   let consecutiveErrors = 0;
   let lastError = null;
   let lastSuccessAt = null;
+
+  async function tickLightweight() {
+    const fp = await fetchKkFingerprint(client, workspaceId, {
+      includeHeavy: opts.includeHeavy !== false,
+      useRpc: opts.useRpc,
+    });
+    if (stopped) return;
+
+    const changedCoreTypes = [];
+    const changedHeavyTypes = [];
+    if (lastFpByType) {
+      for (const [type, val] of Object.entries(fp.byType)) {
+        if (lastFpByType[type] !== val) {
+          if (HEAVY_TYPES.has(type)) changedHeavyTypes.push(type);
+          else changedCoreTypes.push(type);
+        }
+      }
+    }
+
+    lastFp = fp.combined;
+    lastFpByType = { ...fp.byType };
+
+    if (changedCoreTypes.length > 0) {
+      const changedMap = {};
+      await Promise.all(changedCoreTypes.map(async (type) => {
+        changedMap[type] = await loadKkTableRows(client, workspaceId, type, { warehouseId: null });
+      }));
+      if (stopped) return;
+      if (typeof opts.onTablesChanged === 'function') {
+        try { opts.onTablesChanged(changedMap, fp); } catch { /* lỗi UI không làm chết poll */ }
+      }
+    }
+    if (changedHeavyTypes.length > 0 && typeof opts.onHeavyChanged === 'function') {
+      try { opts.onHeavyChanged(changedHeavyTypes, fp); } catch { /* lỗi UI không làm chết poll */ }
+    }
+    if (typeof onChange === 'function' && (changedCoreTypes.length > 0 || changedHeavyTypes.length > 0)) {
+      try { onChange(null, { fp, changedCoreTypes, changedHeavyTypes }); } catch { /* ignore */ }
+    }
+  }
+
+  async function tickFull() {
+    const state = await loadKkRecords(client, workspaceId, warehouseId);
+    if (stopped) return;
+    const fp = stateFingerprint(state);
+    const changed = fp !== lastFp;
+    lastFp = fp;
+    if (changed && typeof onChange === 'function') {
+      try { onChange(state, state.__meta); } catch { /* lỗi UI không làm chết poll */ }
+    }
+  }
 
   async function tick() {
     if (stopped || inFlight) return;
     inFlight = true;
     try {
-      const state = await loadKkRecords(client, workspaceId, warehouseId);
+      if (lightweight) await tickLightweight();
+      else await tickFull();
       if (stopped) return;
-      const fp = stateFingerprint(state);
-      const changed = fp !== lastFp;
       const recovered = consecutiveErrors > 0;
-      lastFp = fp;
       backoff = baseMs;
       consecutiveErrors = 0;
       lastError = null;
       lastSuccessAt = new Date().toISOString();
       if (recovered && typeof opts.onStatusChange === 'function') {
         try { opts.onStatusChange({ ok: true, consecutiveErrors: 0, lastError: null, lastSuccessAt }); } catch { /* ignore */ }
-      }
-      if (changed && typeof onChange === 'function') {
-        try { onChange(state, state.__meta); } catch { /* lỗi UI không làm chết poll */ }
       }
     } catch (e) {
       consecutiveErrors += 1;
@@ -1658,7 +1856,7 @@ export function startKkPolling(client, workspaceId, warehouseId, onChange, opts 
     }
   }
 
-  timer = setTimeout(tick, 0);
+  timer = setTimeout(tick, skipInitialTick ? baseMs : 0);
 
   return {
     stop() {
@@ -1670,7 +1868,7 @@ export function startKkPolling(client, workspaceId, warehouseId, onChange, opts 
     },
     get stopped() { return stopped; },
     getStatus() {
-      return { stopped, inFlight, consecutiveErrors, lastError, lastSuccessAt, nextBackoffMs: backoff };
+      return { stopped, inFlight, consecutiveErrors, lastError, lastSuccessAt, nextBackoffMs: backoff, lastFingerprint: lastFp };
     },
   };
 }

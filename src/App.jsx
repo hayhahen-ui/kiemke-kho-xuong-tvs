@@ -10,7 +10,7 @@ import { createTaskWorkbook, importTaskWorkbook, taskFilename } from './lib/task
 import { loadLocalState, saveLocalState } from './lib/local-db.js';
 import { supabase, cloudMode, initialAuthHashInfo } from './lib/supabase.js';
 import { clearAuthHash, completePasswordSetup, parseAuthFlowFromHash, translateAuthError } from './lib/auth-flow.js';
-import { ensureMigrated, ensureWorkspace, friendlyErrorMessage, getMyRole, loadKkRecords, loadWorkspaceRecords, saveKkRecords, saveWorkspaceRecords, startKkPolling } from './lib/cloud.js';
+import { ensureMigrated, ensureWorkspace, fetchKkFingerprint, friendlyErrorMessage, getMyRole, loadKkCoreRecords, loadKkTableRows, loadWorkspaceRecords, saveKkRecords, saveWorkspaceRecords, startKkPolling } from './lib/cloud.js';
 import { SNAPSHOT_DISCLAIMER, isCountEditable, latestSnapshotForWarehouse, listSnapshots, lockedMessage } from './lib/snapshot.js';
 import { applyManualCount, calculateInventorySnapshot, readIssuedWorkbook, createIssuedTemplate, createSnapshotWorkbook, readCountWorkbook, readWorkshopCounts, createCountTemplate, compareSnapshotCounts, mergeRowsByMaterialName, readMaterialIssueWorkbook, readBomDemandWorkbook, buildStageExplanationRows, classifyWarehouseIssues } from './lib/inventory-snapshot.js';
 import { fetchRealDataBundle } from './lib/real-data.js';
@@ -36,6 +36,53 @@ function hasMigrationIssue(mig) {
   if (mig.summary?.errors?.length) return true;
   if (mig.errors?.length) return true;
   return MIGRATION_ERROR_REASONS.has(mig.reason);
+}
+
+function applyTableRowsToState(prev, type, rows, warehouseId = null) {
+  const next = { ...prev };
+  if (type === 'material') next.materials = rows;
+  else if (type === 'bom') next.bom = rows;
+  else if (type === 'order') next.orders = rows;
+  else if (type === 'production_order') next.productionOrders = rows;
+  else if (type === 'product_mapping') next.productMappings = rows;
+  else if (type === 'norm') next.norms = rows;
+  else if (type === 'import_meta') {
+    const importMeta = {};
+    let orderMappings = [];
+    for (const item of rows) {
+      const taskId = item.taskId || item.metaKey;
+      if (!taskId) continue;
+      importMeta[taskId] = item;
+      if (taskId === 'order-mapping') orderMappings = item.orderMappings || [];
+    }
+    next.importMeta = importMeta;
+    next.orderMappings = orderMappings;
+  } else if (type === 'inventory') {
+    const inv = {};
+    for (const item of rows) {
+      if (item.plant !== undefined && item.catalogNo !== undefined) {
+        inv[inventoryKey(item.plant, item.catalogNo)] = item;
+      }
+    }
+    next.inventory = inv;
+  } else if (type === 'workshop_count') {
+    next.workshopCounts = rows.length || next.importMeta?.['workshop-counts']
+      ? {
+          rows,
+          warnings: next.importMeta?.['workshop-counts']?.warnings || prev.workshopCounts?.warnings || [],
+          dates: next.importMeta?.['workshop-counts']?.dates || prev.workshopCounts?.dates || null,
+        }
+      : null;
+  } else if (type === 'chemical_norm') {
+    next.chemicalNorms = warehouseId
+      ? [...(prev.chemicalNorms || []).filter((r) => r.warehouseId !== warehouseId), ...rows]
+      : rows;
+  } else if (type === 'material_issue') {
+    next.materialIssues = warehouseId
+      ? [...(prev.materialIssues || []).filter((r) => r.warehouseId !== warehouseId), ...rows]
+      : rows;
+  }
+  return next;
 }
 
 const emptyData = () => ({ materials: [], bom: [], orders: [], productionOrders: [], productMappings: [], orderMappings: [], chemicalNorms: [], importMeta: {}, inventory: {}, norms: [], workshopCounts: null, materialIssues: [], workshopWipReports: [], confirmedWip: null });
@@ -112,6 +159,12 @@ function App() {
   const [seedingBundle, setSeedingBundle] = useState(false);
   const [seedProgress, setSeedProgress] = useState('');
   const [seedReport, setSeedReport] = useState(null);
+  const heavyCacheRef = useRef(new Map());
+  const heavyLoadingRef = useRef(new Set());
+  const initialFingerprintRef = useRef(null);
+  const [heavyLoading, setHeavyLoading] = useState('');
+  const [heavyVersion, setHeavyVersion] = useState(0);
+  const [dashboardHeavyRequested, setDashboardHeavyRequested] = useState(false);
   const [cloudLoading, setCloudLoading] = useState(cloudMode);
   const [saving, setSaving] = useState(false);
   const [authFlow, setAuthFlow] = useState(() => initialAuthHashInfo.type);
@@ -228,7 +281,12 @@ function App() {
         } else {
           setMigrationReport(null);
         }
-        const cloudData = await loadKkRecords(supabase, workspace);
+        const cloudData = await loadKkCoreRecords(supabase, workspace);
+        heavyCacheRef.current.clear();
+        heavyLoadingRef.current.clear();
+        setDashboardHeavyRequested(false);
+        setHeavyVersion((v) => v + 1);
+        initialFingerprintRef.current = await fetchKkFingerprint(supabase, workspace, { includeHeavy: true }).catch(() => null);
         let snaps = [];
         try {
           snaps = await listSnapshots(supabase, workspace);
@@ -255,6 +313,40 @@ function App() {
     }
   }, []);
 
+  const ensureHeavyLoaded = useCallback(async (type, targetWarehouseId = null, opts = {}) => {
+    if (!USE_KK_SCHEMA || !supabase || !workspaceId) return;
+    const wh = targetWarehouseId || null;
+    const cacheKey = `${workspaceId}|${type}|${wh || 'ALL'}`;
+    const allKey = `${workspaceId}|${type}|ALL`;
+
+    if (!opts.force) {
+      const cached = heavyCacheRef.current.get(cacheKey) || (wh ? heavyCacheRef.current.get(allKey) : null);
+      if (cached) return;
+    }
+    if (heavyLoadingRef.current.has(cacheKey)) return;
+
+    heavyLoadingRef.current.add(cacheKey);
+    const label = type === 'chemical_norm' ? 'định mức hóa chất' : 'thực xuất vật tư';
+    const scopeLabel = wh ? `kho ${wh}` : 'tất cả các kho';
+    setHeavyLoading(`Đang tải ${label} (${scopeLabel})...`);
+    try {
+      const res = await loadKkTableRows(supabase, workspaceId, type, {
+        warehouseId: wh,
+        pageSize: 1000,
+        onPageProgress: (p) => {
+          setHeavyLoading(`Đang tải ${label} (${scopeLabel}): ${p.loaded}${p.total ? `/${p.total}` : ''} dòng...`);
+        },
+      });
+      heavyCacheRef.current.set(cacheKey, { rows: res.rows, count: res.count, loadedAt: Date.now() });
+      setData((prev) => applyTableRowsToState(prev, type, res.rows, wh));
+    } catch (err) {
+      setSyncError(friendlyErrorMessage(err));
+    } finally {
+      heavyLoadingRef.current.delete(cacheKey);
+      if (heavyLoadingRef.current.size === 0) setHeavyLoading('');
+    }
+  }, [workspaceId]);
+
   const retryMigration = useCallback(async () => {
     if (!USE_KK_SCHEMA || !supabase || !workspaceId || userRole !== 'he_thong' || migrationRetrying) return;
     setMigrationRetrying(true);
@@ -269,8 +361,10 @@ function App() {
         setMigrationReport(null);
         notify('Đã migrate và đối soát dữ liệu cũ thành công.');
       }
-      const refreshed = await loadKkRecords(supabase, workspaceId);
+      heavyCacheRef.current.clear();
+      const refreshed = await loadKkCoreRecords(supabase, workspaceId);
       setData((prev) => ({ ...emptyData(), ...refreshed, workshopWipReports: prev.workshopWipReports, confirmedWip: prev.confirmedWip }));
+      setHeavyVersion((v) => v + 1);
     } catch (error) {
       setSyncError(friendlyErrorMessage(error));
     } finally {
@@ -307,8 +401,10 @@ function App() {
             : `Đã seed ${result.totalInserted} dòng mới vào 11 bảng kk_* và đối soát xong.`,
         );
       }
-      const refreshed = await loadKkRecords(supabase, workspaceId);
+      heavyCacheRef.current.clear();
+      const refreshed = await loadKkCoreRecords(supabase, workspaceId);
       setData((prev) => ({ ...emptyData(), ...refreshed, workshopWipReports: prev.workshopWipReports, confirmedWip: prev.confirmedWip }));
+      setHeavyVersion((v) => v + 1);
     } catch (error) {
       const msg = error?.message || String(error);
       setMigrationReport({
@@ -323,24 +419,60 @@ function App() {
     }
   }, [notify, seedingBundle, userRole, workspaceId]);
 
+  // Chỉ tải lười bảng lớn khi mở đúng màn hình / đúng kho cần dùng
+  useEffect(() => {
+    if (!cloudMode || !USE_KK_SCHEMA || !session?.user || !workspaceId) return;
+    if (page === 'snapshot') {
+      ensureHeavyLoaded('chemical_norm', selectedWarehouse);
+      ensureHeavyLoaded('material_issue', selectedWarehouse);
+    } else if (page === 'orders') {
+      ensureHeavyLoaded('chemical_norm', null);
+    } else if (page === 'wip-reconcile') {
+      ensureHeavyLoaded('material_issue', null);
+    } else if (page === 'overview' && dashboardHeavyRequested) {
+      ensureHeavyLoaded('chemical_norm', null);
+      ensureHeavyLoaded('material_issue', null);
+    }
+  }, [dashboardHeavyRequested, ensureHeavyLoaded, heavyVersion, page, selectedWarehouse, session?.user, workspaceId]);
+
   useEffect(() => {
     if (!USE_KK_SCHEMA || !supabase || !session?.user || !workspaceId) return undefined;
     const handle = startKkPolling(
       supabase,
       workspaceId,
       null,
-      (cloudData) => {
-        setData((prev) => ({ ...emptyData(), ...cloudData, workshopWipReports: prev.workshopWipReports, confirmedWip: prev.confirmedWip }));
-        listSnapshots(supabase, workspaceId)
-          .then((snaps) => {
-            setSnapshots(snaps);
-            setActiveSnapshot(snaps[0] || null);
-          })
-          .catch((snapErr) => setSyncError(friendlyErrorMessage(snapErr)));
-      },
+      null,
       {
+        lightweight: true,
+        skipInitialTick: Boolean(initialFingerprintRef.current),
+        initialFingerprint: initialFingerprintRef.current,
         intervalMs: 30000,
         maxBackoffMs: 300000,
+        onTablesChanged: (changedMap) => {
+          setData((prev) => {
+            let next = prev;
+            for (const [type, res] of Object.entries(changedMap)) {
+              next = applyTableRowsToState(next, type, res.rows, null);
+            }
+            return next;
+          });
+          listSnapshots(supabase, workspaceId)
+            .then((snaps) => {
+              setSnapshots(snaps);
+              setActiveSnapshot(snaps[0] || null);
+            })
+            .catch((snapErr) => setSyncError(friendlyErrorMessage(snapErr)));
+        },
+        onHeavyChanged: (changedHeavyTypes) => {
+          for (const type of changedHeavyTypes) {
+            for (const key of [...heavyCacheRef.current.keys()]) {
+              if (key.startsWith(`${workspaceId}|${type}|`)) {
+                heavyCacheRef.current.delete(key);
+              }
+            }
+          }
+          setHeavyVersion((v) => v + 1);
+        },
         onError: (err, info) => {
           setSyncError(`Mất đồng bộ tạm thời (${info.consecutiveErrors} lần): ${friendlyErrorMessage(err)}. Tự thử lại sau ${Math.round(info.nextBackoffMs / 1000)}s.`);
         },
@@ -412,6 +544,11 @@ function App() {
         setMigrationReport(null);
         setSeedReport(null);
         setSeedProgress('');
+        heavyCacheRef.current.clear();
+        heavyLoadingRef.current.clear();
+        initialFingerprintRef.current = null;
+        setHeavyLoading('');
+        setDashboardHeavyRequested(false);
         setData(emptyData());
         setCloudLoading(false);
       }
@@ -444,8 +581,29 @@ function App() {
     try {
       if (USE_KK_SCHEMA) {
         await saveKkRecords(supabase, workspaceId, next, { changedTypes });
-        const refreshed = await loadKkRecords(supabase, workspaceId);
-        setData({ ...emptyData(), ...refreshed });
+        if (Array.isArray(changedTypes) && changedTypes.length > 0) {
+          const reloaded = await Promise.all(
+            changedTypes.map((type) => loadKkTableRows(supabase, workspaceId, type, { warehouseId: null })),
+          );
+          for (const type of changedTypes) {
+            for (const key of [...heavyCacheRef.current.keys()]) {
+              if (key.startsWith(`${workspaceId}|${type}|`)) heavyCacheRef.current.delete(key);
+            }
+          }
+          setData((prev) => {
+            let merged = { ...prev, ...next };
+            for (const res of reloaded) {
+              merged = applyTableRowsToState(merged, res.type, res.rows, null);
+              if (res.type === 'chemical_norm' || res.type === 'material_issue') {
+                heavyCacheRef.current.set(`${workspaceId}|${res.type}|ALL`, { rows: res.rows, count: res.count, loadedAt: Date.now() });
+              }
+            }
+            return merged;
+          });
+        } else {
+          const refreshed = await loadKkCoreRecords(supabase, workspaceId);
+          setData((prev) => ({ ...emptyData(), ...refreshed, workshopWipReports: prev.workshopWipReports, confirmedWip: prev.confirmedWip }));
+        }
       } else {
         await saveWorkspaceRecords(supabase, workspaceId, session.user.id, next, changedTypes);
         setData(next);
@@ -731,10 +889,13 @@ function App() {
     try {
       if (USE_KK_SCHEMA) {
         const [cloudData, snaps] = await Promise.all([
-          loadKkRecords(supabase, workspaceId),
+          loadKkCoreRecords(supabase, workspaceId),
           listSnapshots(supabase, workspaceId),
         ]);
-        setData({ ...emptyData(), ...cloudData });
+        heavyCacheRef.current.clear();
+        heavyLoadingRef.current.clear();
+        setData((prev) => ({ ...emptyData(), ...cloudData, workshopWipReports: prev.workshopWipReports, confirmedWip: prev.confirmedWip }));
+        setHeavyVersion((v) => v + 1);
         setSnapshots(snaps);
         setActiveSnapshot(latestSnapshotForWarehouse(snaps, selectedWarehouse) || snaps[0] || null);
         setSyncError('');
@@ -916,6 +1077,25 @@ function App() {
             />
           )}
           {cloudMode && syncError && <div className="mapping-warning" style={{ marginBottom: 12 }}><CircleAlert size={16} /><span>{syncError}</span></div>}
+          {cloudMode && heavyLoading && (
+            <div className="mapping-warning" style={{ marginBottom: 12, borderColor: 'rgba(27, 100, 71, 0.3)', background: 'rgba(27, 100, 71, 0.06)', color: 'inherit' }}>
+              <RefreshCw size={15} />
+              <span>{heavyLoading}</span>
+            </div>
+          )}
+          {cloudMode && USE_KK_SCHEMA && page === 'overview' && !dashboardHeavyRequested && !heavyLoading && !data.chemicalNorms?.length && (
+            data.importMeta?.['chemical-norms:HOA_MAU_LAF']?.rowCount || data.importMeta?.['chemical-norms:LAF']?.rowCount || data.importMeta?.['chemical-norms:LVF']?.rowCount || data.importMeta?.['chemical-norms:HOA_MAU_LVF']?.rowCount
+          ) ? (
+            <div className="mapping-warning" style={{ marginBottom: 12, justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+              <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Activity size={15} />
+                <span>Chế độ tải nhanh: định mức hóa chất và thực xuất chỉ tải theo kho khi mở màn hình cần dùng (bấm từng thẻ kho để mở nhanh).</span>
+              </span>
+              <button type="button" className="button button-secondary button-small" onClick={() => setDashboardHeavyRequested(true)}>
+                Tải chi tiết 4 kho
+              </button>
+            </div>
+          ) : null}
           {page === 'overview' && <Dashboard data={data} setPage={setPageSafe} onOpenWarehouse={openWarehouseSnapshot} />}
           {page === 'guide' && <GuidePage data={data} setPage={setPageSafe} onOpenWarehouse={openWarehouseSnapshot} />}
           {page === 'orders' && <OrdersPage data={data} onAdd={() => setModal('order')} onProgress={updateOrderProgress} />}
@@ -1358,8 +1538,10 @@ function DataTasksPage({ data, onImport, onExport, onLoadReal, busyTask, taskErr
     : data.productionOrders;
   const chemicalCount = (warehouseId) => {
     const taskId = 'chemical-norms:' + warehouseId;
-    const batchId = data.importMeta?.[taskId]?.batchId;
-    return data.chemicalNorms.filter((row) => row.warehouseId === warehouseId && (!batchId || row.batchId === batchId)).length;
+    const meta = data.importMeta?.[taskId];
+    const batchId = meta?.batchId;
+    const loaded = data.chemicalNorms.filter((row) => row.warehouseId === warehouseId && (!batchId || row.batchId === batchId)).length;
+    return loaded || Number(meta?.rowCount || 0);
   };
   const tasks = [
     { id: 'orders', title: 'Kế hoạch đơn hàng', description: 'Nhập mã đơn, mã hàng-màu, nhà máy và số lượng kế hoạch.', source: 'DON HANG.xlsx · ADIDAS / LƯU HÓA', count: data.orders.length, unit: 'đơn', icon: Layers3, color: 'blue', action: 'Mở nhập đơn hàng' },
