@@ -7,6 +7,7 @@ const {
   KK_EMAIL,
   KK_PASSWORD,
   KK_WORKSPACE,
+  KK_LEGACY_WORKSPACE,
   KK_EXPECTED_ROWS,
   KK_REQUIRE_PRISTINE,
 } = process.env;
@@ -35,12 +36,14 @@ try {
   if (authErr) throw authErr;
 
   const result = await migrateLegacy(client, KK_WORKSPACE, {
+    legacyWorkspaceId: KK_LEGACY_WORKSPACE || undefined,
     expectedTotalCount,
     requirePristine,
   });
   console.table(result.entities);
   console.log({
     status: result.status,
+    sourceWorkspaceId: result.sourceWorkspaceId,
     workspaceId: result.workspaceId,
     totalSource: result.totalSource,
     totalExpected: result.totalExpected,

@@ -18,6 +18,7 @@ import {
   materialIssueRowUid,
   migrateLegacyRecords,
   recordToRow,
+  resolveLegacyWorkspaceId,
   rowToRecord,
   samePayload,
   saveKkRecords,
@@ -731,11 +732,13 @@ test('PR3: workshopCountRowUid distinguishes colorless rows by sourceRowStt with
 });
 
 test('PR3: migrateLegacy validates expectedTotalCount, requirePristine, payloadMismatch, sourceChanged, and already-matched rerun', async () => {
+  const legacyUuid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
   // 1. expectedTotalCount mismatch
   {
     const client = createMemoryKkClient();
+    client.db.set('workspace_members', [{ workspace_id: legacyUuid }]);
     client.db.set('workspace_records', [
-      { workspace_id: 'ws-1', entity_type: 'material', entity_key: '1', payload: { catalogNo: 1, materialCode: 'M1' } },
+      { workspace_id: legacyUuid, entity_type: 'material', entity_key: '1', payload: { catalogNo: 1, materialCode: 'M1' } },
     ]);
     await assert.rejects(
       () => migrateLegacy(client, 'ws-1', { expectedTotalCount: 2, types: ['material'] }),
@@ -746,8 +749,9 @@ test('PR3: migrateLegacy validates expectedTotalCount, requirePristine, payloadM
   // 2. requirePristine rejects non-empty target
   {
     const client = createMemoryKkClient();
+    client.db.set('workspace_members', [{ workspace_id: legacyUuid }]);
     client.db.set('workspace_records', [
-      { workspace_id: 'ws-1', entity_type: 'material', entity_key: '1', payload: { catalogNo: 1, materialCode: 'M1' } },
+      { workspace_id: legacyUuid, entity_type: 'material', entity_key: '1', payload: { catalogNo: 1, materialCode: 'M1' } },
     ]);
     client.db.set('kk_material', [
       { id: 'old', workspace_id: 'ws-1', warehouse_id: '', entity_key: '1', payload: { catalogNo: 1, materialCode: 'M1' }, version: 1 },
@@ -761,11 +765,13 @@ test('PR3: migrateLegacy validates expectedTotalCount, requirePristine, payloadM
   // 3. Successful migrate then already-matched rerun
   {
     const client = createMemoryKkClient();
+    client.db.set('workspace_members', [{ workspace_id: legacyUuid }]);
     client.db.set('workspace_records', [
-      { workspace_id: 'ws-1', entity_type: 'material', entity_key: '1', payload: { catalogNo: 1, materialCode: 'M1' } },
+      { workspace_id: legacyUuid, entity_type: 'material', entity_key: '1', payload: { catalogNo: 1, materialCode: 'M1' } },
     ]);
     const first = await migrateLegacy(client, 'ws-1', { expectedTotalCount: 1, requirePristine: true, types: ['material'] });
     assert.equal(first.status, 'migrated');
+    assert.equal(first.sourceWorkspaceId, legacyUuid);
     assert.equal(first.totalInserted, 1);
     const second = await migrateLegacy(client, 'ws-1', { expectedTotalCount: 1, types: ['material'] });
     assert.equal(second.status, 'already-matched');
@@ -916,4 +922,119 @@ test('PR3: readWorkshopCounts keeps colorless rows separated by sourceRowStt', a
   assert.deepEqual(parsed.rows.map((r) => r.sourceRowStt).sort(), ['1', '2']);
   assert.deepEqual(parsed.rows.map((r) => r.quantity).sort((a, b) => a - b), [10, 25]);
 });
+
+test('resolveLegacyWorkspaceId maps text kk_* workspace_id to legacy UUID from workspace_members and handles errors', async () => {
+  const legacyUuid = '11111111-2222-4333-8444-555555555555';
+  const secondUuid = '66666666-7777-4888-9999-000000000000';
+
+  // Explicit valid / invalid
+  const expOk = await resolveLegacyWorkspaceId({}, 'tvs-default', legacyUuid);
+  assert.equal(expOk.workspaceId, legacyUuid);
+  assert.equal(expOk.error, null);
+  const expBad = await resolveLegacyWorkspaceId({}, 'tvs-default', 'not-a-uuid');
+  assert.equal(expBad.workspaceId, null);
+  assert.equal(expBad.error.reason, 'legacy_workspace_invalid');
+
+  // Single member discovered automatically
+  const singleClient = createMemoryKkClient();
+  singleClient.db.set('workspace_members', [{ workspace_id: legacyUuid, created_at: '2026-01-01T00:00:00Z' }]);
+  const rSingle = await resolveLegacyWorkspaceId(singleClient, 'tvs-default');
+  assert.equal(rSingle.workspaceId, legacyUuid);
+  assert.equal(rSingle.source, 'single_member');
+
+  // Multiple members -> ambiguous
+  const multiClient = createMemoryKkClient();
+  multiClient.db.set('workspace_members', [
+    { workspace_id: legacyUuid, created_at: '2026-01-01T00:00:00Z' },
+    { workspace_id: secondUuid, created_at: '2026-01-02T00:00:00Z' },
+  ]);
+  const rMulti = await resolveLegacyWorkspaceId(multiClient, 'tvs-default');
+  assert.equal(rMulti.workspaceId, null);
+  assert.equal(rMulti.error.reason, 'legacy_workspace_ambiguous');
+  assert.deepEqual(rMulti.candidates, [legacyUuid, secondUuid]);
+
+  // Zero members + text target -> clear error instead of 11x 22P02
+  const emptyClient = createMemoryKkClient();
+  emptyClient.db.set('workspace_members', []);
+  const rEmpty = await resolveLegacyWorkspaceId(emptyClient, 'tvs-default');
+  assert.equal(rEmpty.workspaceId, null);
+  assert.equal(rEmpty.error.reason, 'legacy_workspace_not_found');
+
+  // Missing workspace_members table -> fallback to targetWorkspaceId (legacy fake clients)
+  const noMembersClient = createMemoryKkClient({ missingTables: ['workspace_members'] });
+  const rFallback = await resolveLegacyWorkspaceId(noMembersClient, 'ws-1');
+  assert.equal(rFallback.workspaceId, 'ws-1');
+  assert.equal(rFallback.error, null);
+});
+
+test('ensureMigrated discovers legacy UUID from workspace_members, migrates all 11 types insert-only into tvs-default, and reports detailed errors', async () => {
+  const legacyUuid = '11111111-2222-4333-8444-555555555555';
+  const client = createMemoryKkClient({ role: 'he_thong' });
+  client.db.set('workspace_members', [{ workspace_id: legacyUuid, user_id: '00000000-0000-0000-0000-000000000001', role: 'owner' }]);
+  client.db.set('workspace_records', [
+    { workspace_id: legacyUuid, entity_type: 'material', entity_key: '1', payload: { catalogNo: 1, materialCode: 'M1', unit: 'MÉT', extra: { nested: 1, undef: undefined } } },
+    { workspace_id: legacyUuid, entity_type: 'bom', entity_key: '1|LAF||P||||', payload: { catalogNo: 1, plant: 'LAF', productKey: 'P', rate: 1.5 } },
+    { workspace_id: legacyUuid, entity_type: 'order', entity_key: 'ORD-1', payload: { orderNo: 'ORD-1', model: 'MOD', color: 'BLK', plant: 'LAF' } },
+    { workspace_id: legacyUuid, entity_type: 'inventory', entity_key: 'LAF|1', payload: { catalogNo: 1, plant: 'LAF', received: 10, actual: 5 } },
+    { workspace_id: legacyUuid, entity_type: 'norm', entity_key: '1|P|7||', payload: { catalogNo: 1, productKey: 'P', size: '7', process: '', rate: 0.2 } },
+    { workspace_id: legacyUuid, entity_type: 'production_order', entity_key: 'b1|PO1|MOD|BLK', payload: { batchId: 'b1', orderNo: 'PO1', model: 'MOD', color: 'BLK', plannedQty: 100 } },
+    { workspace_id: legacyUuid, entity_type: 'product_mapping', entity_key: 'P1', payload: { sourceProductCode: 'P1', productKey: 'MOD_BLK' } },
+    { workspace_id: legacyUuid, entity_type: 'chemical_norm', entity_key: 'HOA_MAU_LAF|b1|1', payload: { warehouseId: 'HOA_MAU_LAF', batchId: 'b1', sourceRow: 1, materialCode: 'CHEM1', unit: 'KÍ' } },
+    { workspace_id: legacyUuid, entity_type: 'import_meta', entity_key: 'workshop-bundle', payload: { taskId: 'workshop-bundle', rowCount: 1 } },
+    { workspace_id: legacyUuid, entity_type: 'workshop_count', entity_key: 'LAF|M1|MÉT|', payload: { warehouseId: 'LAF', materialCode: 'M1', unit: 'MÉT', materialColor: '', quantity: 7 } },
+    { workspace_id: legacyUuid, entity_type: 'material_issue', entity_key: 'LAF|PO1|CHẶT|M1|MÉT|', payload: { warehouseId: 'LAF', po: 'PO1', stage: 'CHẶT', materialCode: 'M1', unit: 'MÉT', issuedQty: 12 } },
+  ]);
+
+  const mig = await ensureMigrated(client, 'tvs-default', { role: 'he_thong' });
+  assert.equal(mig.sourceWorkspaceId, legacyUuid);
+  assert.equal(mig.targetWorkspaceId, 'tvs-default');
+  assert.equal(mig.summary.errors.length, 0);
+  for (const t of TYPES) {
+    assert.equal(mig.summary.entities[t].done, true, `${t} must be done`);
+    assert.equal(mig.summary.entities[t].inserted, 1, `${t} must insert 1`);
+    assert.equal(mig.summary.entities[t].target, 1, `${t} must have 1 row in kk_*`);
+  }
+  assert.equal(client.deletedTables.includes('workspace_records'), false);
+  assert.equal(client.db.get('workspace_records').length, 11);
+
+  // Second run skips immediately because all 11 types are marked done
+  const mig2 = await ensureMigrated(client, 'tvs-default', { role: 'he_thong' });
+  assert.equal(mig2.skipped, true);
+  assert.deepEqual(mig2.pending, []);
+
+  // Verify detailed error object when payloadMismatch occurs
+  const badDb = { workspace_records: [{ workspace_id: legacyUuid, entity_type: 'material', entity_key: '1', payload: { catalogNo: 1, materialCode: 'M1' } }], kk_material: [], kk_migration_log: [] };
+  const badClient = {
+    from(table) {
+      const st = { table, op: 'select' };
+      const api = {
+        select() { return api; },
+        eq() { return api; },
+        order() { return api; },
+        range() { return api; },
+        insert(rows) {
+          st.op = 'insert';
+          badDb.kk_material.push(...rows.map((r) => ({ ...r, id: 'm1', payload: { ...r.payload, materialCode: 'BAD' } })));
+          return api;
+        },
+        upsert() { st.op = 'upsert'; return api; },
+        then(resolve, reject) {
+          Promise.resolve().then(() => {
+            if (st.op === 'insert') return { data: [{ id: 'm1', version: 1, entity_key: '1' }], error: null };
+            if (st.op === 'upsert') return { data: null, error: null };
+            return { data: badDb[st.table] || [], error: null };
+          }).then(resolve, reject);
+        },
+      };
+      return api;
+    },
+  };
+  const badSummary = await migrateLegacyRecords(badClient, 'tvs-default', { sourceWorkspaceId: legacyUuid, types: ['material'] });
+  const mismatchErr = badSummary.errors.find((e) => e.phase === 'verify_payload');
+  assert.ok(mismatchErr);
+  assert.equal(mismatchErr.code, 'PAYLOAD_MISMATCH');
+  assert.equal(mismatchErr.table, 'kk_material');
+  assert.match(mismatchErr.sampleKeys[0], /materialCode/);
+});
+
 

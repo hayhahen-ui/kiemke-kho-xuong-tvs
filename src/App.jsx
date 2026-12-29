@@ -18,6 +18,24 @@ import { readWorkshopWipReport, reconcileWorkshopWip, createWipReconcileWorkbook
 
 const USE_KK_SCHEMA = import.meta.env.VITE_KK_SCHEMA === 'true';
 const DEFAULT_KK_WORKSPACE_ID = import.meta.env.VITE_KK_WORKSPACE_ID?.trim() || 'tvs-default';
+const DEFAULT_LEGACY_WORKSPACE_ID = import.meta.env.VITE_LEGACY_WORKSPACE_ID?.trim() || '';
+
+const MIGRATION_ERROR_REASONS = new Set([
+  'log_read_error',
+  'log_write_error',
+  'legacy_probe_error',
+  'legacy_workspace_invalid',
+  'legacy_workspace_lookup_error',
+  'legacy_workspace_ambiguous',
+  'legacy_workspace_not_found',
+]);
+
+function hasMigrationIssue(mig) {
+  if (!mig) return false;
+  if (mig.summary?.errors?.length) return true;
+  if (mig.errors?.length) return true;
+  return MIGRATION_ERROR_REASONS.has(mig.reason);
+}
 
 const emptyData = () => ({ materials: [], bom: [], orders: [], productionOrders: [], productMappings: [], orderMappings: [], chemicalNorms: [], importMeta: {}, inventory: {}, norms: [], workshopCounts: null, materialIssues: [], workshopWipReports: [], confirmedWip: null });
 const navItems = [
@@ -88,6 +106,8 @@ function App() {
   const [activeSnapshot, setActiveSnapshot] = useState(null);
   const [userRole, setUserRole] = useState(null);
   const [syncError, setSyncError] = useState('');
+  const [migrationReport, setMigrationReport] = useState(null);
+  const [migrationRetrying, setMigrationRetrying] = useState(false);
   const [cloudLoading, setCloudLoading] = useState(cloudMode);
   const [saving, setSaving] = useState(false);
   const [authFlow, setAuthFlow] = useState(() => initialAuthHashInfo.type);
@@ -196,10 +216,13 @@ function App() {
           throw new Error(`Tài khoản chưa được cấp quyền vào workspace "${workspace}".`);
         }
         if (role === 'he_thong') {
-          const mig = await ensureMigrated(supabase, workspace, { role });
-          if (mig?.summary?.errors?.length || mig?.reason === 'log_write_error' || mig?.reason === 'legacy_probe_error') {
-            setSyncError(`Cảnh báo migrate dữ liệu cũ: còn lỗi ở bước đối chiếu/ghi (${mig.reason || `${mig.summary.errors.length} lỗi`}).`);
-          }
+          const mig = await ensureMigrated(supabase, workspace, {
+            role,
+            legacyWorkspaceId: DEFAULT_LEGACY_WORKSPACE_ID || undefined,
+          });
+          setMigrationReport(hasMigrationIssue(mig) ? mig : null);
+        } else {
+          setMigrationReport(null);
         }
         const cloudData = await loadKkRecords(supabase, workspace);
         let snaps = [];
@@ -214,6 +237,7 @@ function App() {
         setData({ ...emptyData(), ...cloudData });
         setLoginError('');
       } else {
+        setMigrationReport(null);
         const workspace = await ensureWorkspace(supabase);
         const cloudData = await loadWorkspaceRecords(supabase, workspace);
         setWorkspaceId(workspace);
@@ -226,6 +250,29 @@ function App() {
       setCloudLoading(false);
     }
   }, []);
+
+  const retryMigration = useCallback(async () => {
+    if (!USE_KK_SCHEMA || !supabase || !workspaceId || userRole !== 'he_thong' || migrationRetrying) return;
+    setMigrationRetrying(true);
+    try {
+      const mig = await ensureMigrated(supabase, workspaceId, {
+        role: userRole,
+        legacyWorkspaceId: DEFAULT_LEGACY_WORKSPACE_ID || undefined,
+      });
+      if (hasMigrationIssue(mig)) {
+        setMigrationReport(mig);
+      } else {
+        setMigrationReport(null);
+        notify('Đã migrate và đối soát dữ liệu cũ thành công.');
+      }
+      const refreshed = await loadKkRecords(supabase, workspaceId);
+      setData((prev) => ({ ...emptyData(), ...refreshed, workshopWipReports: prev.workshopWipReports, confirmedWip: prev.confirmedWip }));
+    } catch (error) {
+      setSyncError(friendlyErrorMessage(error));
+    } finally {
+      setMigrationRetrying(false);
+    }
+  }, [migrationRetrying, notify, userRole, workspaceId]);
 
   useEffect(() => {
     if (!USE_KK_SCHEMA || !supabase || !session?.user || !workspaceId) return undefined;
@@ -313,6 +360,7 @@ function App() {
         setActiveSnapshot(null);
         setUserRole(null);
         setSyncError('');
+        setMigrationReport(null);
         setData(emptyData());
         setCloudLoading(false);
       }
@@ -794,6 +842,13 @@ function App() {
 
         <div className="page-content">
           {!cloudMode && <div className="local-notice"><ShieldCheck size={17} /><span><strong>Đồng bộ tự động từ ổ O:.</strong> Nguồn: <code>O:\1 KHOI VAN HANH\BO PHAN KHO\KIEM KE KHO - XUONG</code>{data.bundleGeneratedAt ? ` · Cập nhật: ${new Date(data.bundleGeneratedAt).toLocaleString('vi-VN')}` : ''}.</span><button onClick={loadRealDataset} disabled={busyTask === 'real-bundle'}>{busyTask === 'real-bundle' ? 'Đang đồng bộ...' : 'Đồng bộ mới nhất'}</button></div>}
+          {cloudMode && migrationReport && (
+            <MigrationWarningBanner
+              report={migrationReport}
+              retrying={migrationRetrying}
+              onRetry={userRole === 'he_thong' ? retryMigration : null}
+            />
+          )}
           {cloudMode && syncError && <div className="mapping-warning" style={{ marginBottom: 12 }}><CircleAlert size={16} /><span>{syncError}</span></div>}
           {page === 'overview' && <Dashboard data={data} setPage={setPageSafe} onOpenWarehouse={openWarehouseSnapshot} />}
           {page === 'guide' && <GuidePage data={data} setPage={setPageSafe} onOpenWarehouse={openWarehouseSnapshot} />}
@@ -1639,6 +1694,128 @@ function SetPasswordScreen({ mode, email, onSubmit, onCancel, error, saving }) {
 
 function CloudAccessScreen({ error, onSignOut }) {
   return <div className="login-screen"><div className="login-card"><div className="brand-mark large"><ShieldCheck size={25} /></div><div className="eyebrow">KHO XƯỞNG · QUYỀN TRUY CẬP</div><h1>Chưa có workspace</h1><p>{error}</p><p>Hãy nhờ quản trị viên thêm email của bạn vào <code>workspace_members</code>, rồi đăng nhập lại.</p><button className="button button-primary full-width" onClick={onSignOut}>Đăng xuất</button></div></div>;
+}
+
+function MigrationWarningBanner({ report, retrying, onRetry }) {
+  const [expanded, setExpanded] = useState(false);
+  const errors = report?.summary?.errors || report?.errors || [];
+  const entityEntries = Object.entries(report?.summary?.entities || {});
+  const sourceWs = report?.sourceWorkspaceId || report?.summary?.sourceWorkspaceId || '';
+  const targetWs = report?.targetWorkspaceId || report?.summary?.targetWorkspaceId || '';
+  const label = errors.length
+    ? `${errors.length} lỗi`
+    : (report?.reason || 'chưa hoàn tất');
+
+  return (
+    <div className="mapping-warning" style={{ flexDirection: 'column', alignItems: 'stretch', marginBottom: 12 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+        <button
+          type="button"
+          onClick={() => setExpanded((prev) => !prev)}
+          aria-expanded={expanded}
+          style={{ display: 'flex', alignItems: 'center', gap: 8, background: 'none', border: 'none', padding: 0, color: 'inherit', font: 'inherit', textAlign: 'left', cursor: 'pointer', flex: '1 1 260px' }}
+        >
+          <CircleAlert size={16} />
+          <span>
+            <strong>Cảnh báo migrate dữ liệu cũ:</strong> còn lỗi ở bước đối chiếu/ghi ({label}). Bấm để {expanded ? 'ẩn' : 'xem'} chi tiết từng lỗi.
+          </span>
+        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button type="button" className="button button-ghost button-small" onClick={() => setExpanded((prev) => !prev)}>
+            {expanded ? 'Ẩn chi tiết' : `Xem chi tiết (${label})`}
+          </button>
+          {onRetry && (
+            <button type="button" className="button button-secondary button-small" onClick={onRetry} disabled={retrying}>
+              <RefreshCw size={13} /> {retrying ? 'Đang chạy...' : 'Thử migrate lại'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {expanded && (
+        <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid rgba(177, 124, 49, 0.3)', display: 'grid', gap: 10, fontSize: 12 }}>
+          <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+            {sourceWs && <span><strong>Nguồn legacy:</strong> <code>{sourceWs}</code></span>}
+            {targetWs && <span><strong>Đích kk_*:</strong> <code>{targetWs}</code></span>}
+            {report?.reason && <span><strong>Mã trạng thái:</strong> <code>{report.reason}</code></span>}
+          </div>
+          {report?.error && !errors.length && <div>{report.error}</div>}
+
+          {errors.length > 0 && (
+            <div style={{ display: 'grid', gap: 6 }}>
+              <strong>Chi tiết từng lỗi ({errors.length}):</strong>
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+                  <thead>
+                    <tr style={{ textAlign: 'left', borderBottom: '1px solid rgba(177, 124, 49, 0.3)' }}>
+                      <th style={{ padding: '4px 6px' }}>#</th>
+                      <th style={{ padding: '4px 6px' }}>Loại / Bảng</th>
+                      <th style={{ padding: '4px 6px' }}>Bước</th>
+                      <th style={{ padding: '4px 6px' }}>Mã</th>
+                      <th style={{ padding: '4px 6px' }}>Thông báo lỗi</th>
+                      <th style={{ padding: '4px 6px' }}>Khóa mẫu</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {errors.map((e, i) => (
+                      <tr key={`${e.type}-${e.phase}-${i}`} style={{ borderBottom: '1px solid rgba(177, 124, 49, 0.16)', verticalAlign: 'top' }}>
+                        <td style={{ padding: '4px 6px' }}>{i + 1}</td>
+                        <td style={{ padding: '4px 6px' }}><code>{e.type || '*'}</code>{e.table ? <> → <code>{e.table}</code></> : null}</td>
+                        <td style={{ padding: '4px 6px' }}><code>{e.phase || '-'}</code></td>
+                        <td style={{ padding: '4px 6px' }}><code>{e.code || '-'}</code></td>
+                        <td style={{ padding: '4px 6px', wordBreak: 'break-word' }}>{e.error}</td>
+                        <td style={{ padding: '4px 6px', wordBreak: 'break-all' }}>{Array.isArray(e.sampleKeys) && e.sampleKeys.length ? e.sampleKeys.join(', ') : '-'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {entityEntries.length > 0 && (
+            <div style={{ display: 'grid', gap: 6 }}>
+              <strong>Bảng đối soát số dòng (insert-only, giữ nguyên bảng legacy):</strong>
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+                  <thead>
+                    <tr style={{ textAlign: 'left', borderBottom: '1px solid rgba(177, 124, 49, 0.3)' }}>
+                      <th style={{ padding: '4px 6px' }}>Loại</th>
+                      <th style={{ padding: '4px 6px' }}>Bảng đích</th>
+                      <th style={{ padding: '4px 6px' }}>Nguồn</th>
+                      <th style={{ padding: '4px 6px' }}>Duy nhất</th>
+                      <th style={{ padding: '4px 6px' }}>Đã chèn</th>
+                      <th style={{ padding: '4px 6px' }}>Đã có</th>
+                      <th style={{ padding: '4px 6px' }}>Đích kk_*</th>
+                      <th style={{ padding: '4px 6px' }}>Thiếu</th>
+                      <th style={{ padding: '4px 6px' }}>Lệch</th>
+                      <th style={{ padding: '4px 6px' }}>Trạng thái</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {entityEntries.map(([type, st]) => (
+                      <tr key={type} style={{ borderBottom: '1px solid rgba(177, 124, 49, 0.16)' }}>
+                        <td style={{ padding: '4px 6px' }}><code>{type}</code></td>
+                        <td style={{ padding: '4px 6px' }}><code>{st.table || '-'}</code></td>
+                        <td style={{ padding: '4px 6px' }}>{st.source ?? 0}</td>
+                        <td style={{ padding: '4px 6px' }}>{st.uniqueSource ?? 0}</td>
+                        <td style={{ padding: '4px 6px' }}>{st.inserted ?? 0}</td>
+                        <td style={{ padding: '4px 6px' }}>{st.skippedExisting ?? 0}</td>
+                        <td style={{ padding: '4px 6px' }}>{st.target ?? 0}</td>
+                        <td style={{ padding: '4px 6px' }}>{st.missing ?? 0}</td>
+                        <td style={{ padding: '4px 6px' }}>{st.payloadMismatch ?? 0}</td>
+                        <td style={{ padding: '4px 6px' }}>{st.done ? 'Đạt' : 'Lỗi'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function LoadingScreen({ label }) { return <div className="loading-screen"><div className="loader" /><strong>{label}</strong><span>Đang kết nối không gian dữ liệu</span></div>; }

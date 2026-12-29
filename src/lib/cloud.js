@@ -995,14 +995,112 @@ async function fetchExistingRows(client, table, workspaceId, pageSize) {
   return { byKey, error: null };
 }
 
-async function readLegacyByType(client, workspaceId, type, pageSize) {
+function jsonRoundTrip(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function firstPayloadDiffKeys(expected, actual, limit = 5) {
+  const e = expected && typeof expected === 'object' ? expected : {};
+  const a = actual && typeof actual === 'object' ? actual : {};
+  const all = [...new Set([...Object.keys(e), ...Object.keys(a)])];
+  return all.filter((k) => !samePayload(e[k], a[k])).slice(0, limit);
+}
+
+/**
+ * Tìm workspace_id (UUID) của bảng legacy workspace_records.
+ * Lý do: workspace_records.workspace_id có kiểu uuid (supabase/schema.sql),
+ * trong khi kk_*.workspace_id có kiểu text (mặc định "tvs-default").
+ */
+export async function resolveLegacyWorkspaceId(client, targetWorkspaceId, explicitLegacyId = '') {
+  const explicit = String(explicitLegacyId ?? '').trim();
+  if (explicit) {
+    if (!isValidUuid(explicit)) {
+      return {
+        workspaceId: null,
+        source: 'explicit',
+        error: {
+          code: '22P02',
+          reason: 'legacy_workspace_invalid',
+          message: `VITE_LEGACY_WORKSPACE_ID ("${explicit}") không phải UUID hợp lệ của bảng workspace_records.`,
+        },
+      };
+    }
+    return { workspaceId: explicit, source: 'explicit', error: null };
+  }
+
+  let memberships = null;
+  let memberErr = null;
+  try {
+    const res = await client
+      .from('workspace_members')
+      .select('workspace_id')
+      .order('created_at', { ascending: true })
+      .limit(10);
+    memberships = res?.data ?? null;
+    memberErr = res?.error ?? null;
+  } catch (e) {
+    memberErr = e;
+  }
+
+  if (memberErr) {
+    if (isMissingTableError(memberErr)) {
+      return { workspaceId: targetWorkspaceId, source: 'fallback_no_members_table', error: null };
+    }
+    if (isValidUuid(targetWorkspaceId)) {
+      return { workspaceId: targetWorkspaceId, source: 'target_uuid_fallback', error: null };
+    }
+    return {
+      workspaceId: null,
+      source: 'lookup_error',
+      error: {
+        code: String(memberErr.code || ''),
+        reason: 'legacy_workspace_lookup_error',
+        message: `Không đọc được workspace_members để tìm workspace legacy UUID: ${memberErr.message || String(memberErr)}`,
+      },
+    };
+  }
+
+  const ids = [...new Set((memberships || []).map((m) => String(m?.workspace_id || '').trim()).filter(Boolean))];
+  if (ids.includes(targetWorkspaceId)) {
+    return { workspaceId: targetWorkspaceId, source: 'matched_member', error: null };
+  }
+  if (ids.length === 1) {
+    return { workspaceId: ids[0], source: 'single_member', error: null };
+  }
+  if (ids.length > 1) {
+    return {
+      workspaceId: null,
+      source: 'ambiguous',
+      candidates: ids,
+      error: {
+        code: 'AMBIGUOUS_WORKSPACE',
+        reason: 'legacy_workspace_ambiguous',
+        message: `Tài khoản thuộc ${ids.length} workspace legacy (${ids.join(', ')}). Hãy đặt VITE_LEGACY_WORKSPACE_ID để chọn đúng nguồn migrate.`,
+      },
+    };
+  }
+  if (isValidUuid(targetWorkspaceId)) {
+    return { workspaceId: targetWorkspaceId, source: 'target_uuid_no_member', error: null };
+  }
+  return {
+    workspaceId: null,
+    source: 'not_found',
+    error: {
+      code: 'LEGACY_WORKSPACE_NOT_FOUND',
+      reason: 'legacy_workspace_not_found',
+      message: `Tài khoản chưa nằm trong workspace_members và đích kk_* ("${targetWorkspaceId}") không phải UUID. Hãy thêm admin vào workspace_members hoặc đặt VITE_LEGACY_WORKSPACE_ID.`,
+    },
+  };
+}
+
+async function readLegacyByType(client, sourceWorkspaceId, type, pageSize) {
   const rows = [];
   let total;
   while (true) {
     const { data, count, error } = await client
       .from('workspace_records')
       .select('entity_key,payload', { count: 'exact' })
-      .eq('workspace_id', workspaceId)
+      .eq('workspace_id', sourceWorkspaceId)
       .eq('entity_type', type)
       .order('entity_key', { ascending: true })
       .range(rows.length, rows.length + pageSize - 1);
@@ -1030,42 +1128,115 @@ export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
   const pageSize = opts.pageSize ?? PAGE_SIZE;
   const typesToRun = Array.isArray(opts.types) && opts.types.length ? opts.types : TYPES;
   const requirePristine = Boolean(opts.requirePristine);
-  const summary = { entities: {}, errors: [], totalSource: 0, totalExpected: opts.expectedTotalCount ?? null, sourceChanged: false };
+  const targetWorkspaceId = workspaceId;
+  const sourceWorkspaceId = String(opts.sourceWorkspaceId ?? opts.legacyWorkspaceId ?? workspaceId);
+  const summary = {
+    sourceWorkspaceId,
+    targetWorkspaceId,
+    entities: {},
+    errors: [],
+    totalSource: 0,
+    totalExpected: opts.expectedTotalCount ?? null,
+    sourceChanged: false,
+  };
 
   for (const type of typesToRun) {
     const table = TABLE_BY_TYPE[type];
 
-    // 1. Đọc legacy workspace_records phân trang
-    const { rows: legacy, error: readErr } = await readLegacyByType(client, workspaceId, type, pageSize);
+    // 1. Đọc legacy workspace_records phân trang (dùng sourceWorkspaceId UUID của bảng legacy)
+    const { rows: legacy, error: readErr } = await readLegacyByType(client, sourceWorkspaceId, type, pageSize);
     if (readErr) {
-      summary.errors.push({ type, phase: 'read_legacy', code: readErr.code, error: readErr.message || String(readErr) });
-      summary.entities[type] = { source: 0, uniqueSource: 0, inserted: 0, skippedExisting: 0, missing: 0, payloadMismatch: 0, target: 0, done: false, writeFailed: true };
+      summary.errors.push({
+        type,
+        table: 'workspace_records',
+        targetTable: table,
+        phase: 'read_legacy',
+        code: readErr.code || '',
+        error: readErr.message || String(readErr),
+      });
+      summary.entities[type] = {
+        table,
+        source: 0,
+        uniqueSource: 0,
+        inserted: 0,
+        skippedExisting: 0,
+        missing: 0,
+        payloadMismatch: 0,
+        target: 0,
+        done: false,
+        writeFailed: true,
+      };
       continue;
     }
     summary.totalSource += legacy.length;
 
     if (legacy.length === 0) {
-      summary.entities[type] = { source: 0, uniqueSource: 0, inserted: 0, skippedExisting: 0, missing: 0, payloadMismatch: 0, target: 0, done: true, skipped: true };
+      summary.entities[type] = {
+        table,
+        source: 0,
+        uniqueSource: 0,
+        inserted: 0,
+        skippedExisting: 0,
+        missing: 0,
+        payloadMismatch: 0,
+        target: 0,
+        done: true,
+        skipped: true,
+      };
       continue;
     }
 
     // 2. Map sang record shape thật + gán row_uid ổn định theo biến thể
     const recs = legacy.map((row) => {
       const p = row.payload && typeof row.payload === 'object' ? { ...row.payload } : {};
-      return { ...p, workspaceId };
+      return { ...p, workspaceId: targetWorkspaceId };
     });
-    const prepared = assignRowUidsByVariant(type, recs, workspaceId);
+    const prepared = assignRowUidsByVariant(type, recs, targetWorkspaceId);
 
     // 3. Đọc danh sách entity_key hiện có trong kk_* (P0-8: bỏ qua dòng đã tồn tại, KHÔNG ghi đè!)
-    const { byKey: existingByKey, error: targetReadErr } = await fetchExistingRows(client, table, workspaceId, pageSize);
+    const { byKey: existingByKey, error: targetReadErr } = await fetchExistingRows(client, table, targetWorkspaceId, pageSize);
     if (targetReadErr) {
-      summary.errors.push({ type, phase: 'read_target', code: targetReadErr.code, error: targetReadErr.message || String(targetReadErr) });
-      summary.entities[type] = { source: legacy.length, uniqueSource: 0, inserted: 0, skippedExisting: 0, missing: 0, payloadMismatch: 0, target: 0, done: false, writeFailed: true };
+      summary.errors.push({
+        type,
+        table,
+        phase: 'read_target',
+        code: targetReadErr.code || '',
+        error: targetReadErr.message || String(targetReadErr),
+      });
+      summary.entities[type] = {
+        table,
+        source: legacy.length,
+        uniqueSource: 0,
+        inserted: 0,
+        skippedExisting: 0,
+        missing: 0,
+        payloadMismatch: 0,
+        target: 0,
+        done: false,
+        writeFailed: true,
+      };
       continue;
     }
     if (requirePristine && existingByKey.size > 0) {
-      summary.errors.push({ type, phase: 'require_pristine', error: `Bảng đích ${table} đã có ${existingByKey.size} dòng (requirePristine=true).` });
-      summary.entities[type] = { source: legacy.length, uniqueSource: 0, inserted: 0, skippedExisting: existingByKey.size, missing: 0, payloadMismatch: 0, target: existingByKey.size, done: false, writeFailed: true };
+      summary.errors.push({
+        type,
+        table,
+        phase: 'require_pristine',
+        code: 'TARGET_NOT_EMPTY',
+        error: `Bảng đích ${table} đã có ${existingByKey.size} dòng (requirePristine=true).`,
+      });
+      summary.entities[type] = {
+        table,
+        source: legacy.length,
+        uniqueSource: 0,
+        inserted: 0,
+        skippedExisting: existingByKey.size,
+        missing: 0,
+        payloadMismatch: 0,
+        target: existingByKey.size,
+        done: false,
+        writeFailed: true,
+      };
       continue;
     }
 
@@ -1075,13 +1246,21 @@ export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
     const insertedKeySet = new Set();
     let skippedExisting = 0;
     let mapFailed = false;
-    for (const rec of prepared) {
+    for (let idx = 0; idx < prepared.length; idx += 1) {
+      const rec = prepared[idx];
       let row;
       try {
-        row = recordToRow(table, workspaceId, rec, { includeVersion: true, version: 1 });
+        row = recordToRow(table, targetWorkspaceId, rec, { includeVersion: true, version: 1 });
       } catch (e) {
         mapFailed = true;
-        summary.errors.push({ type, phase: 'map', error: e.message || String(e) });
+        summary.errors.push({
+          type,
+          table,
+          phase: 'map',
+          code: 'MAP_ERROR',
+          error: e.message || String(e),
+          sampleKeys: [String(legacy[idx]?.entity_key ?? idx)],
+        });
         break;
       }
       const k = row.entity_key;
@@ -1116,52 +1295,115 @@ export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
               insertedKeySet.delete(singleRow.entity_key);
             } else {
               writeFailed = true;
-              summary.errors.push({ type, phase: 'write', code: singleErr.code, error: singleErr.message || String(singleErr) });
+              summary.errors.push({
+                type,
+                table,
+                phase: 'write',
+                code: singleErr.code || '',
+                error: singleErr.message || String(singleErr),
+                sampleKeys: [singleRow.entity_key],
+              });
               break;
             }
           }
           if (writeFailed) break;
         } else {
           writeFailed = true;
-          summary.errors.push({ type, phase: 'write', code: error.code, error: error.message || String(error) });
+          summary.errors.push({
+            type,
+            table,
+            phase: 'write',
+            code: error.code || '',
+            error: error.message || String(error),
+            sampleKeys: chunk.slice(0, 3).map((r) => r.entity_key),
+          });
           break;
         }
       }
     }
 
-    // 6. Đọc lại kk_* xác nhận từng khóa VÀ đối chiếu sâu samePayload cho các dòng mới chèn (học từ Devin PR #3)
-    const { byKey: afterByKey, error: verifyErr } = await fetchExistingRows(client, table, workspaceId, pageSize);
+    // 6. Đọc lại kk_* xác nhận từng khóa VÀ đối chiếu sâu samePayload cho các dòng mới chèn
+    const { byKey: afterByKey, error: verifyErr } = await fetchExistingRows(client, table, targetWorkspaceId, pageSize);
     if (verifyErr) {
       writeFailed = true;
-      summary.errors.push({ type, phase: 'verify_target', code: verifyErr.code, error: verifyErr.message || String(verifyErr) });
+      summary.errors.push({
+        type,
+        table,
+        phase: 'verify_target',
+        code: verifyErr.code || '',
+        error: verifyErr.message || String(verifyErr),
+      });
     }
     let missingCount = 0;
     let payloadMismatchCount = 0;
+    const missingSamples = [];
+    const mismatchSamples = [];
     if (!verifyErr) {
       for (const [k, expectedRow] of uniqueByKey.entries()) {
         const saved = afterByKey.get(k);
         if (!saved) {
           missingCount += 1;
+          if (missingSamples.length < 5) missingSamples.push(k);
           continue;
         }
-        if (insertedKeySet.has(k) && expectedRow.payload !== undefined && !samePayload(saved.payload ?? {}, expectedRow.payload)) {
-          payloadMismatchCount += 1;
+        if (insertedKeySet.has(k) && expectedRow.payload !== undefined) {
+          const expectedJson = jsonRoundTrip(expectedRow.payload);
+          const savedJson = jsonRoundTrip(saved.payload ?? {});
+          if (!samePayload(savedJson, expectedJson)) {
+            payloadMismatchCount += 1;
+            if (mismatchSamples.length < 5) {
+              const diffFields = firstPayloadDiffKeys(expectedJson, savedJson);
+              mismatchSamples.push(diffFields.length ? `${k} [${diffFields.join(',')}]` : k);
+            }
+          }
         }
+      }
+      if (missingCount > 0) {
+        summary.errors.push({
+          type,
+          table,
+          phase: 'verify_missing',
+          code: 'MISSING_ROWS',
+          error: `Thiếu ${missingCount} dòng sau khi ghi vào ${table}.`,
+          sampleKeys: missingSamples,
+        });
+      }
+      if (payloadMismatchCount > 0) {
+        summary.errors.push({
+          type,
+          table,
+          phase: 'verify_payload',
+          code: 'PAYLOAD_MISMATCH',
+          error: `Lệch payload ở ${payloadMismatchCount} dòng mới chèn vào ${table}.`,
+          sampleKeys: mismatchSamples,
+        });
       }
     } else {
       missingCount = uniqueByKey.size;
     }
 
-    // 7. Đọc lại nguồn legacy để phát hiện thay đổi trong lúc di trú (học từ Devin PR #3)
+    // 7. Đọc lại nguồn legacy để phát hiện thay đổi trong lúc di trú
     let entitySourceChanged = false;
-    const { rows: legacyAfter, error: reReadErr } = await readLegacyByType(client, workspaceId, type, pageSize);
+    const { rows: legacyAfter, error: reReadErr } = await readLegacyByType(client, sourceWorkspaceId, type, pageSize);
     if (reReadErr) {
       writeFailed = true;
-      summary.errors.push({ type, phase: 'reread_legacy', code: reReadErr.code, error: reReadErr.message || String(reReadErr) });
-    } else if (!samePayload(legacy, legacyAfter)) {
+      summary.errors.push({
+        type,
+        table: 'workspace_records',
+        phase: 'reread_legacy',
+        code: reReadErr.code || '',
+        error: reReadErr.message || String(reReadErr),
+      });
+    } else if (!samePayload(jsonRoundTrip(legacy), jsonRoundTrip(legacyAfter))) {
       entitySourceChanged = true;
       summary.sourceChanged = true;
-      summary.errors.push({ type, phase: 'source_changed', error: `Nguồn legacy ${type} thay đổi trong lúc chuyển. Cần kiểm tra lại.` });
+      summary.errors.push({
+        type,
+        table: 'workspace_records',
+        phase: 'source_changed',
+        code: 'SOURCE_CHANGED',
+        error: `Nguồn legacy ${type} thay đổi trong lúc chuyển. Cần kiểm tra lại.`,
+      });
     }
 
     const uniqueSourceCount = uniqueByKey.size;
@@ -1174,7 +1416,7 @@ export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
       .upsert(
         {
           entity_type: type,
-          workspace_id: workspaceId,
+          workspace_id: targetWorkspaceId,
           source_count: legacy.length,
           target_count: targetCount,
           done,
@@ -1183,10 +1425,17 @@ export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
         { onConflict: 'entity_type,workspace_id' },
       );
     if (logErr) {
-      summary.errors.push({ type, phase: 'log', error: logErr.message || String(logErr) });
+      summary.errors.push({
+        type,
+        table: 'kk_migration_log',
+        phase: 'log',
+        code: logErr.code || '',
+        error: logErr.message || String(logErr),
+      });
     }
 
     summary.entities[type] = {
+      table,
       source: legacy.length,
       uniqueSource: uniqueSourceCount,
       inserted,
@@ -1203,7 +1452,9 @@ export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
   if (Number.isInteger(opts.expectedTotalCount) && summary.totalSource !== opts.expectedTotalCount) {
     summary.errors.push({
       type: '*',
+      table: 'workspace_records',
       phase: 'expected_total_count',
+      code: 'COUNT_MISMATCH',
       error: `Tổng dòng legacy đọc được (${summary.totalSource}) khác expectedTotalCount (${opts.expectedTotalCount}).`,
     });
   }
@@ -1221,7 +1472,14 @@ export async function ensureMigrated(client, workspaceId, opts = {}) {
     .from('kk_migration_log')
     .select('entity_type,done')
     .eq('workspace_id', workspaceId);
-  if (logErr) return { skipped: true, reason: 'log_read_error', error: logErr.message || String(logErr) };
+  if (logErr) {
+    return {
+      skipped: true,
+      reason: 'log_read_error',
+      error: logErr.message || String(logErr),
+      errors: [{ type: '*', table: 'kk_migration_log', phase: 'read_log', code: logErr.code || '', error: logErr.message || String(logErr) }],
+    };
+  }
 
   const doneSet = new Set((logs || []).filter((r) => r.done).map((r) => r.entity_type));
   const pending = TYPES.filter((t) => !doneSet.has(t));
@@ -1246,7 +1504,15 @@ export async function ensureMigrated(client, workspaceId, opts = {}) {
         },
         { onConflict: 'entity_type,workspace_id' },
       );
-      if (upsertErr) logErrors.push({ type: t, error: upsertErr.message || String(upsertErr) });
+      if (upsertErr) {
+        logErrors.push({
+          type: t,
+          table: 'kk_migration_log',
+          phase: 'log',
+          code: upsertErr.code || '',
+          error: upsertErr.message || String(upsertErr),
+        });
+      }
     }
     if (logErrors.length) {
       return { skipped: false, reason: 'log_write_error', errors: logErrors };
@@ -1254,11 +1520,46 @@ export async function ensureMigrated(client, workspaceId, opts = {}) {
     return { skipped: true, reason: 'no_legacy_table' };
   }
   if (probe?.error) {
-    return { skipped: true, reason: 'legacy_probe_error', error: probe.error.message || String(probe.error) };
+    const msg = probe.error.message || String(probe.error);
+    return {
+      skipped: true,
+      reason: 'legacy_probe_error',
+      error: msg,
+      errors: [{ type: '*', table: 'workspace_records', phase: 'probe_legacy', code: probe.error.code || '', error: msg }],
+    };
   }
 
-  const summary = await migrateLegacyRecords(client, workspaceId, { ...opts, types: pending });
-  return { skipped: false, pending, summary };
+  // Giải quyết sourceWorkspaceId (UUID của workspace_records) tách biệt với workspaceId (text của kk_*)
+  const resolved = await resolveLegacyWorkspaceId(
+    client,
+    workspaceId,
+    opts.sourceWorkspaceId ?? opts.legacyWorkspaceId ?? '',
+  );
+  if (resolved.error || !resolved.workspaceId) {
+    const err = resolved.error || { reason: 'legacy_workspace_not_found', code: '', message: 'Không xác định được workspace legacy UUID.' };
+    return {
+      skipped: false,
+      reason: err.reason,
+      error: err.message,
+      candidates: resolved.candidates || [],
+      targetWorkspaceId: workspaceId,
+      errors: [{ type: '*', table: 'workspace_members', phase: 'resolve_legacy_workspace', code: err.code || '', error: err.message }],
+    };
+  }
+
+  const summary = await migrateLegacyRecords(client, workspaceId, {
+    ...opts,
+    sourceWorkspaceId: resolved.workspaceId,
+    types: pending,
+  });
+  return {
+    skipped: false,
+    pending,
+    sourceWorkspaceId: resolved.workspaceId,
+    sourceResolution: resolved.source,
+    targetWorkspaceId: workspaceId,
+    summary,
+  };
 }
 
 // ---------------------------------------------------------------------------

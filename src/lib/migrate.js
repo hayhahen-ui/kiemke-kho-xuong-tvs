@@ -1,10 +1,9 @@
-import { migrateLegacyRecords } from './cloud.js';
+import { migrateLegacyRecords, resolveLegacyWorkspaceId } from './cloud.js';
 
 /**
  * Wrapper nghiêm ngặt cho di trú cutover `workspace_records` -> 11 bảng `kk_*`.
- * Học từ Devin PR #3 (`expectedTotalCount`, tùy chọn `requirePristine`, kiểm chứng
- * sâu `samePayload` sau insert, đọc lại nguồn legacy không đổi) nhưng giữ nền
- * Anti P0-7/P0-8 (insert-only, không ghi đè dữ liệu mới, không xóa legacy).
+ * Hỗ trợ tách `sourceWorkspaceId` (UUID của legacy `workspace_records`) và
+ * `workspaceId` (text của `kk_*`, VD `tvs-default`). Insert-only, không xóa legacy.
  */
 export async function migrateLegacy(client, workspaceId, opts = {}) {
   if (!client || typeof client.from !== 'function') {
@@ -20,8 +19,18 @@ export async function migrateLegacy(client, workspaceId, opts = {}) {
     throw new Error('expectedTotalCount bắt buộc là số nguyên >= 0 đã kiểm đếm độc lập trước cutover.');
   }
 
+  const resolved = await resolveLegacyWorkspaceId(
+    client,
+    ws,
+    opts.sourceWorkspaceId ?? opts.legacyWorkspaceId ?? '',
+  );
+  if (resolved.error || !resolved.workspaceId) {
+    throw new Error(resolved.error?.message || 'Không xác định được workspace_id (UUID) nguồn legacy.');
+  }
+
   const summary = await migrateLegacyRecords(client, ws, {
     ...opts,
+    sourceWorkspaceId: resolved.workspaceId,
     expectedTotalCount,
     requirePristine: Boolean(opts.requirePristine),
   });
@@ -32,7 +41,7 @@ export async function migrateLegacy(client, workspaceId, opts = {}) {
 
   if (summary.errors.length > 0 || failedTypes.length > 0) {
     const details = [
-      ...summary.errors.map((e) => `[${e.type}:${e.phase}] ${e.error}`),
+      ...summary.errors.map((e) => `[${e.type}:${e.phase}${e.code ? `:${e.code}` : ''}] ${e.error}`),
       ...failedTypes.map((x) => `[not_done] ${x}`),
     ].join('; ');
     const err = new Error(`Di trú chưa đạt xác minh: ${details}`);
@@ -46,6 +55,7 @@ export async function migrateLegacy(client, workspaceId, opts = {}) {
 
   return {
     status,
+    sourceWorkspaceId: resolved.workspaceId,
     workspaceId: ws,
     totalSource: summary.totalSource,
     totalExpected: summary.totalExpected,
