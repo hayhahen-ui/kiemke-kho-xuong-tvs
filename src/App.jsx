@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity, ArrowDownToLine, ArrowLeftRight, BookOpen, Boxes, Check, ChevronDown,
   CircleAlert, ClipboardCheck, ClipboardList, Cloud, CloudOff, FileSpreadsheet, Filter,
@@ -8,7 +8,8 @@ import {
 import { PLANTS, WAREHOUSES, VARIANCE_TOLERANCE, detectProgressAnomalies, formatVariance, getInventoryRows, getPlantName, getPlantSummary, getTheoreticalRequirements, getWarehouseName, summarizeTheoreticalRequirements, inventoryKey, mergeWipProgress, money, orderKey, productKey, productMappingKey, resolveEffectiveStageQuantities, resolveOrderCommand, statusTone } from './lib/model.js';
 import { createTaskWorkbook, importTaskWorkbook, taskFilename } from './lib/task-workbooks.js';
 import { loadLocalState, saveLocalState } from './lib/local-db.js';
-import { supabase, cloudMode } from './lib/supabase.js';
+import { supabase, cloudMode, initialAuthHashInfo } from './lib/supabase.js';
+import { clearAuthHash, completePasswordSetup, parseAuthFlowFromHash, translateAuthError } from './lib/auth-flow.js';
 import { ensureMigrated, ensureWorkspace, friendlyErrorMessage, getMyRole, loadKkRecords, loadWorkspaceRecords, saveKkRecords, saveWorkspaceRecords, startKkPolling } from './lib/cloud.js';
 import { SNAPSHOT_DISCLAIMER, isCountEditable, latestSnapshotForWarehouse, listSnapshots, lockedMessage } from './lib/snapshot.js';
 import { applyManualCount, calculateInventorySnapshot, readIssuedWorkbook, createIssuedTemplate, createSnapshotWorkbook, readCountWorkbook, readWorkshopCounts, createCountTemplate, compareSnapshotCounts, mergeRowsByMaterialName, readMaterialIssueWorkbook, readBomDemandWorkbook, buildStageExplanationRows, classifyWarehouseIssues } from './lib/inventory-snapshot.js';
@@ -89,7 +90,19 @@ function App() {
   const [syncError, setSyncError] = useState('');
   const [cloudLoading, setCloudLoading] = useState(cloudMode);
   const [saving, setSaving] = useState(false);
-  const [loginError, setLoginError] = useState('');
+  const [authFlow, setAuthFlow] = useState(() => initialAuthHashInfo.type);
+  const authFlowRef = useRef(initialAuthHashInfo.type);
+  const [passwordError, setPasswordError] = useState('');
+  const [passwordSaving, setPasswordSaving] = useState(false);
+  const [loginError, setLoginError] = useState(() => (
+    !initialAuthHashInfo.type && (initialAuthHashInfo.errorCode || initialAuthHashInfo.errorDescription)
+      ? translateAuthError({
+          code: initialAuthHashInfo.errorCode,
+          message: initialAuthHashInfo.errorDescription,
+        })
+      : ''
+  ));
+  const [loginNotice, setLoginNotice] = useState('');
   const [toast, setToast] = useState('');
   const [modal, setModal] = useState('');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -244,16 +257,55 @@ function App() {
   }, [session?.user, workspaceId]);
 
   useEffect(() => {
+    authFlowRef.current = authFlow;
+  }, [authFlow]);
+
+  useEffect(() => {
+    if (!cloudMode) return undefined;
+    if (!initialAuthHashInfo.type && (initialAuthHashInfo.errorCode || initialAuthHashInfo.errorDescription)) {
+      clearAuthHash();
+    }
+    const onHashChange = () => {
+      const info = parseAuthFlowFromHash(window.location.hash);
+      if (info.type) {
+        authFlowRef.current = info.type;
+        setAuthFlow(info.type);
+        setPasswordError('');
+        setLoginError('');
+      } else if (info.errorCode || info.errorDescription) {
+        setLoginError(translateAuthError({ code: info.errorCode, message: info.errorDescription }));
+        clearAuthHash();
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  useEffect(() => {
     if (!supabase) return undefined;
     let alive = true;
     supabase.auth.getSession().then(({ data: result }) => {
       if (!alive) return;
       setSession(result.session);
+      if (authFlowRef.current) {
+        setCloudLoading(false);
+        return;
+      }
       if (result.session?.user) hydrateCloud(result.session.user);
       else setCloudLoading(false);
     }).catch(() => setCloudLoading(false));
-    const { data: authData } = supabase.auth.onAuthStateChange((_event, newSession) => {
+    const { data: authData } = supabase.auth.onAuthStateChange((event, newSession) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        authFlowRef.current = 'recovery';
+        setAuthFlow('recovery');
+        setPasswordError('');
+        setLoginError('');
+      }
       setSession(newSession);
+      if (authFlowRef.current) {
+        setCloudLoading(false);
+        return;
+      }
       if (newSession?.user) window.setTimeout(() => hydrateCloud(newSession.user), 0);
       else {
         setWorkspaceId(null);
@@ -311,12 +363,64 @@ function App() {
   const signIn = async (event) => {
     event.preventDefault();
     setLoginError('');
+    setLoginNotice('');
     const form = new FormData(event.currentTarget);
     const { error } = await supabase.auth.signInWithPassword({
       email: String(form.get('email') || '').trim(),
       password: String(form.get('password') || ''),
     });
-    if (error) setLoginError('Email hoặc mật khẩu không đúng.');
+    if (error) setLoginError(translateAuthError(error) || 'Email hoặc mật khẩu không đúng.');
+  };
+
+  const submitNewPassword = async (event) => {
+    event.preventDefault();
+    if (!supabase || passwordSaving) return;
+    setPasswordError('');
+    const form = new FormData(event.currentTarget);
+    const password = String(form.get('password') || '');
+    const confirmPassword = String(form.get('confirmPassword') || '');
+    setPasswordSaving(true);
+    try {
+      const result = await completePasswordSetup(supabase, password, confirmPassword);
+      if (!result.ok) {
+        setPasswordError(result.error);
+        return;
+      }
+      clearAuthHash();
+      const { data: sessionData } = await supabase.auth.getSession();
+      const activeSession = sessionData?.session ?? session;
+      authFlowRef.current = null;
+      setAuthFlow(null);
+      setPasswordError('');
+      setLoginError('');
+      setLoginNotice('');
+      if (activeSession?.user) {
+        setSession(activeSession);
+        setCloudLoading(true);
+        notify('Đã đặt mật khẩu mới và đăng nhập thành công.');
+        hydrateCloud(activeSession.user);
+      } else {
+        setSession(null);
+        setCloudLoading(false);
+        setLoginNotice('Đã đặt mật khẩu mới. Vui lòng đăng nhập bằng mật khẩu vừa tạo.');
+      }
+    } finally {
+      setPasswordSaving(false);
+    }
+  };
+
+  const cancelAuthFlow = async () => {
+    clearAuthHash();
+    authFlowRef.current = null;
+    setAuthFlow(null);
+    setPasswordError('');
+    setLoginError('');
+    setLoginNotice('');
+    if (supabase && session) {
+      await supabase.auth.signOut();
+    }
+    setSession(null);
+    setCloudLoading(false);
   };
 
   const importTask = async (taskId, file) => {
@@ -633,8 +737,20 @@ function App() {
   const signOut = async () => { if (supabase) await supabase.auth.signOut(); };
 
   if (!cloudMode && localLoading) return <LoadingScreen label="Đang tải dữ liệu kho xưởng" />;
+  if (cloudMode && authFlow) {
+    return (
+      <SetPasswordScreen
+        mode={authFlow}
+        email={session?.user?.email || ''}
+        onSubmit={submitNewPassword}
+        onCancel={cancelAuthFlow}
+        error={passwordError}
+        saving={passwordSaving}
+      />
+    );
+  }
   if (cloudMode && cloudLoading) return <LoadingScreen label="Đang đồng bộ dữ liệu xưởng" />;
-  if (cloudMode && !session) return <LoginScreen onSubmit={signIn} error={loginError} />;
+  if (cloudMode && !session) return <LoginScreen onSubmit={signIn} error={loginError} notice={loginNotice} />;
   if (cloudMode && session && !workspaceId && loginError) return <CloudAccessScreen error={loginError} onSignOut={signOut} />;
 
   const currentNav = navItems.find((item) => item.id === page) || navItems[0];
@@ -1481,8 +1597,44 @@ function StatusBadge({ status }) { return <span className={`status-badge ${statu
 function EmptyInline({ text }) { return <div className="empty-inline"><Package size={18} />{text}</div>; }
 function EmptyState({ title, text, action, onAction }) { return <div className="empty-state"><div className="empty-illustration"><FileSpreadsheet size={25} /></div><strong>{title}</strong><p>{text}</p>{action && <button className="button button-secondary button-small" onClick={onAction}><Plus size={14} />{action}</button>}</div>; }
 
-function LoginScreen({ onSubmit, error }) {
-  return <div className="login-screen"><div className="login-card"><div className="brand-mark large"><Package size={25} /></div><div className="eyebrow">KHO XƯỞNG · HỆ THỐNG NỘI BỘ</div><h1>Đăng nhập</h1><p>Truy cập dữ liệu dùng chung của Hóa mẫu, LAF và LVF.</p><form onSubmit={onSubmit}><label>Email<input name="email" type="email" autoComplete="username" required placeholder="ten@congty.com" /></label><label>Mật khẩu<input name="password" type="password" autoComplete="current-password" required placeholder="••••••••••" /></label>{error && <div className="login-error">{error}</div>}<button className="button button-primary full-width" type="submit">Đăng nhập hệ thống</button></form><div className="login-note"><ShieldCheck size={15} /> Tài khoản được tạo bởi quản trị Supabase.</div></div></div>;
+function LoginScreen({ onSubmit, error, notice }) {
+  return <div className="login-screen"><div className="login-card"><div className="brand-mark large"><Package size={25} /></div><div className="eyebrow">KHO XƯỞNG · HỆ THỐNG NỘI BỘ</div><h1>Đăng nhập</h1><p>Truy cập dữ liệu dùng chung của Hóa mẫu, LAF và LVF.</p><form onSubmit={onSubmit}><label>Email<input name="email" type="email" autoComplete="username" required placeholder="ten@congty.com" /></label><label>Mật khẩu<input name="password" type="password" autoComplete="current-password" required placeholder="••••••••••" /></label>{notice && <div className="login-note" role="status" style={{ marginTop: 0, padding: 9, borderTop: 'none', borderRadius: 7, background: '#edf7f2', color: '#1b6447' }}>{notice}</div>}{error && <div className="login-error" role="alert">{error}</div>}<button className="button button-primary full-width" type="submit">Đăng nhập hệ thống</button></form><div className="login-note"><ShieldCheck size={15} /> Tài khoản được tạo bởi quản trị Supabase.</div></div></div>;
+}
+
+function SetPasswordScreen({ mode, email, onSubmit, onCancel, error, saving }) {
+  const isInvite = mode === 'invite';
+  const title = isInvite ? 'Đặt mật khẩu kích hoạt' : 'Đặt lại mật khẩu';
+  const subtitle = isInvite
+    ? `Bạn đã mở liên kết mời${email ? ` cho ${email}` : ''}. Hãy đặt mật khẩu mới để xác nhận tài khoản và vào hệ thống.`
+    : `Bạn đã mở liên kết đặt lại mật khẩu${email ? ` cho ${email}` : ''}. Hãy nhập mật khẩu mới để tiếp tục đăng nhập.`;
+  return (
+    <div className="login-screen">
+      <div className="login-card">
+        <div className="brand-mark large"><ShieldCheck size={25} /></div>
+        <div className="eyebrow">{isInvite ? 'KHO XƯỞNG · XÁC NHẬN LỜI MỜI' : 'KHO XƯỞNG · KHÔI PHỤC MẬT KHẨU'}</div>
+        <h1>{title}</h1>
+        <p>{subtitle}</p>
+        <form onSubmit={onSubmit} noValidate>
+          <label>
+            Mật khẩu mới (tối thiểu 8 ký tự)
+            <input name="password" type="password" autoComplete="new-password" placeholder="Nhập mật khẩu mới" disabled={saving} />
+          </label>
+          <label>
+            Xác nhận mật khẩu mới
+            <input name="confirmPassword" type="password" autoComplete="new-password" placeholder="Nhập lại mật khẩu mới" disabled={saving} />
+          </label>
+          {error && <div className="login-error" role="alert">{error}</div>}
+          <button className="button button-primary full-width" type="submit" disabled={saving}>
+            {saving ? 'Đang lưu mật khẩu...' : 'Lưu mật khẩu và vào hệ thống'}
+          </button>
+          <button className="button button-ghost full-width" type="button" onClick={onCancel} disabled={saving}>
+            Quay lại đăng nhập
+          </button>
+        </form>
+        <div className="login-note"><ShieldCheck size={15} /> Mật khẩu mới được cập nhật trực tiếp qua Supabase Auth.</div>
+      </div>
+    </div>
+  );
 }
 
 function CloudAccessScreen({ error, onSignOut }) {
