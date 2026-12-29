@@ -189,7 +189,15 @@ SELECT pg_temp.assert_eq('T4k P0-4 RPC valid expected_version bumps to 3',
   (SELECT version::text FROM public.kk_update_versioned('kk_bom','ws1','1|LAF|LAF|MOD_BLK||||',2,'{"rate":3.0}'::jsonb)), '3');
 SELECT pg_temp.assert_fails_code('T4l P0-3 RPC dinh_muc payload blocked 42501', '42501',
   $$SELECT * FROM public.kk_update_versioned('kk_bom','ws1','1|LAF|LAF|MOD_BLK||||',3,'{"payload":{"hack":1}}'::jsonb)$$);
+SELECT pg_temp.assert_fails_code('T4m dinh_muc rate = 0 blocked 22023', '22023',
+  $$SELECT * FROM public.kk_update_versioned('kk_bom','ws1','1|LAF|LAF|MOD_BLK||||',3,'{"rate":0}'::jsonb)$$);
+SELECT pg_temp.assert_fails_code('T4n dinh_muc rate = -1 blocked 22023', '22023',
+  $$SELECT * FROM public.kk_update_versioned('kk_bom','ws1','1|LAF|LAF|MOD_BLK||||',3,'{"rate":-1}'::jsonb)$$);
 RESET ROLE;
+
+-- Kiểm tra qty âm bị chặn CHECK (23514) trên cả kk_workshop_count và kk_snapshot_counts
+SELECT pg_temp.assert_fails_code('T4o kk_workshop_count negative qty blocked 23514', '23514',
+  $$INSERT INTO public.kk_workshop_count (workspace_id, warehouse_id, entity_key, material_code, unit, qty) VALUES ('ws1','LAF','k-neg-qty','M','u',-1)$$);
 
 -- ============================================================================
 -- T5 (P0-5 + P0-1): Khóa kỳ chặn CẢ bảng live kk_workshop_count / kk_material_issue + chặn gắn chéo workspace
@@ -200,6 +208,8 @@ INSERT INTO public.kk_snapshots (id, workspace_id, period_code, cutoff_at, wareh
 VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'ws1', '2026-12-HM', '2026-12-29T00:00:00Z', ARRAY['HOA_MAU_LAF'], 'don');
 INSERT INTO public.kk_snapshot_counts (id, workspace_id, snapshot_id, warehouse_id, material_code, unit, row_uid, qty)
 VALUES ('cccccccc-cccc-4ccc-8ccc-cccccccccccc', 'ws1', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'HOA_MAU_LAF', 'CHEM-1', 'KÍ', '44444444-4444-4444-8444-444444444444', 10);
+SELECT pg_temp.assert_fails_code('T5-neg kk_snapshot_counts negative qty blocked 23514', '23514',
+  $$INSERT INTO public.kk_snapshot_counts (workspace_id, snapshot_id, warehouse_id, material_code, unit, row_uid, qty) VALUES ('ws1','aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','HOA_MAU_LAF','CHEM-NEG','KÍ','55555555-5555-4555-8555-555555555555',-2)$$);
 RESET ROLE;
 
 -- Kiểm tra ws2 admin KHÔNG gắn được count ws2 vào snapshot ws1 (P0-1)
@@ -209,13 +219,17 @@ SELECT pg_temp.assert_fails_code('T5a P0-1 ws2 cannot attach count to ws1 snapsh
   $$INSERT INTO public.kk_snapshot_counts (workspace_id, snapshot_id, warehouse_id, material_code, unit, row_uid, qty) VALUES ('ws2','aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','HOA_MAU_LAF','X','KÍ','66666666-6666-4666-8666-666666666666',1)$$);
 RESET ROLE;
 
--- he_thong ws1 khóa kỳ qua RPC nguyên tử kk_set_snapshot_status
+-- he_thong ws1 khóa kỳ qua RPC nguyên tử kk_set_snapshot_status (4 tham số, bắt buộc lý do)
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000001","role":"authenticated"}', true);
+SELECT pg_temp.assert_fails_code('T5b0 RPC lock blank reason blocked 22023', '22023',
+  $$SELECT * FROM public.kk_set_snapshot_status('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','locked',1,'   ')$$);
+SELECT pg_temp.assert_fails_code('T5b1 RPC lock null reason blocked 22023', '22023',
+  $$SELECT * FROM public.kk_set_snapshot_status('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','locked',1,NULL)$$);
 SELECT pg_temp.assert_fails_code('T5b RPC lock stale version blocked 40001', '40001',
-  $$SELECT * FROM public.kk_set_snapshot_status('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','locked',99)$$);
+  $$SELECT * FROM public.kk_set_snapshot_status('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','locked',99,'Kiểm thử version cũ')$$);
 SELECT pg_temp.assert_eq('T5c RPC lock v1->v2',
-  (SELECT status || ':' || version::text FROM public.kk_set_snapshot_status('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','locked',1)),
+  (SELECT status || ':' || version::text FROM public.kk_set_snapshot_status('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','locked',1,'Chốt kỳ smoke test')),
   'locked:2');
 RESET ROLE;
 
@@ -248,9 +262,12 @@ RESET ROLE;
 SELECT pg_temp.assert_fails_code('T5h historical locked snapshot count still immutable', '42501',
   $$UPDATE public.kk_snapshot_counts SET qty = 999 WHERE id='cccccccc-cccc-4ccc-8ccc-cccccccccccc'$$);
 
--- Audit log ghi đủ insert, lock
+-- Audit log ghi đủ insert, lock kèm reason và snapshot_counts_total
 SELECT pg_temp.assert_eq('T5i audit logged insert+lock',
   (SELECT string_agg(op, ',' ORDER BY id) FROM public.kk_audit_log WHERE row_id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'),
   'insert,lock');
+SELECT pg_temp.assert_eq('T5j audit recorded reason and snapshot_counts_total',
+  (SELECT coalesce(reason,'') || ':' || coalesce(after->>'snapshot_counts_total','') FROM public.kk_audit_log WHERE row_id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' AND op='lock'),
+  'Chốt kỳ smoke test:1');
 
 ROLLBACK;

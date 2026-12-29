@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS public.kk_snapshot_counts (
   unit             text NOT NULL,
   normalized_color text NOT NULL DEFAULT '',
   row_uid          uuid NOT NULL DEFAULT gen_random_uuid(),
-  qty              numeric,
+  qty              numeric CONSTRAINT kk_snapshot_counts_qty_nonneg_chk CHECK (qty IS NULL OR qty >= 0),
   base_qty         numeric,
   payload          jsonb NOT NULL DEFAULT '{}'::jsonb,
   version          bigint NOT NULL DEFAULT 1,
@@ -63,6 +63,17 @@ CREATE TABLE IF NOT EXISTS public.kk_snapshot_counts (
   updated_at       timestamptz NOT NULL DEFAULT now(),
   UNIQUE (snapshot_id, warehouse_id, material_code, unit, normalized_color, row_uid)
 );
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conrelid = 'public.kk_snapshot_counts'::regclass
+       AND conname = 'kk_snapshot_counts_qty_nonneg_chk'
+  ) THEN
+    ALTER TABLE public.kk_snapshot_counts
+      ADD CONSTRAINT kk_snapshot_counts_qty_nonneg_chk CHECK (qty IS NULL OR qty >= 0);
+  END IF;
+END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS kk_snapshot_counts_rowuid_uidx
   ON public.kk_snapshot_counts (row_uid);
 CREATE INDEX IF NOT EXISTS kk_snapshot_counts_snapshot_idx
@@ -299,20 +310,28 @@ BEGIN
   RETURN NEW;
 END $$;
 
+ALTER TABLE public.kk_audit_log
+  ADD COLUMN IF NOT EXISTS reason text;
+
 CREATE OR REPLACE FUNCTION public.kk_snapshots_audit_status()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public
 AS $$
+DECLARE
+  v_reason text;
+  v_count  bigint;
 BEGIN
   IF TG_OP = 'INSERT' THEN
-    INSERT INTO public.kk_audit_log (workspace_id, warehouse_id, actor, role, table_name, op, row_id, after)
-    VALUES (NEW.workspace_id, NULL, auth.uid(), public.kk_my_role(), 'kk_snapshots', 'insert', NEW.id, to_jsonb(NEW));
+    INSERT INTO public.kk_audit_log (workspace_id, warehouse_id, actor, role, table_name, op, row_id, after, reason)
+    VALUES (NEW.workspace_id, NULL, auth.uid(), public.kk_my_role(), 'kk_snapshots', 'insert', NEW.id, to_jsonb(NEW), nullif(btrim(current_setting('kk.status_reason', true)), ''));
     RETURN NEW;
   END IF;
   IF TG_OP = 'UPDATE' AND NEW.status IS DISTINCT FROM OLD.status THEN
-    INSERT INTO public.kk_audit_log (workspace_id, warehouse_id, actor, role, table_name, op, row_id, before, after)
+    v_reason := nullif(btrim(current_setting('kk.status_reason', true)), '');
+    SELECT count(*) INTO v_count FROM public.kk_snapshot_counts WHERE snapshot_id = NEW.id;
+    INSERT INTO public.kk_audit_log (workspace_id, warehouse_id, actor, role, table_name, op, row_id, before, after, reason)
     VALUES (
       NEW.workspace_id,
       NULL,
@@ -322,17 +341,22 @@ BEGIN
       CASE NEW.status WHEN 'locked' THEN 'lock' ELSE 'unlock' END,
       NEW.id,
       to_jsonb(OLD),
-      to_jsonb(NEW)
+      to_jsonb(NEW) || jsonb_build_object('snapshot_counts_total', v_count),
+      v_reason
     );
   END IF;
   RETURN NEW;
 END $$;
 
--- P0-4 + P0-6: RPC khóa/mở kỳ nguyên tử (FOR UPDATE + expected_version + SECURITY INVOKER)
+-- Dọn chữ ký 3 tham số cũ nếu nâng cấp từ 813ca34
+DROP FUNCTION IF EXISTS public.kk_set_snapshot_status(uuid, text, bigint);
+
+-- P0-4 + P0-6: RPC khóa/mở kỳ nguyên tử (FOR UPDATE + expected_version + bắt buộc lý do audit + SECURITY INVOKER)
 CREATE OR REPLACE FUNCTION public.kk_set_snapshot_status(
   p_snapshot_id      uuid,
   p_target_status    text,
-  p_expected_version bigint
+  p_expected_version bigint,
+  p_reason           text DEFAULT NULL
 )
 RETURNS TABLE (
   id uuid,
@@ -350,12 +374,17 @@ SET search_path = public
 AS $$
 DECLARE
   v_found_ver bigint;
+  v_reason    text;
 BEGIN
   IF p_target_status NOT IN ('open','locked') THEN
     RAISE EXCEPTION 'kk_set_snapshot_status: trạng thái không hợp lệ (%)' , p_target_status USING ERRCODE = '22023';
   END IF;
   IF p_expected_version IS NULL OR p_expected_version < 1 THEN
     RAISE EXCEPTION 'kk_version_required: p_expected_version bắt buộc >= 1' USING ERRCODE = '40001';
+  END IF;
+  v_reason := nullif(btrim(p_reason), '');
+  IF v_reason IS NULL THEN
+    RAISE EXCEPTION 'kk_reason_required: cần ghi lý do khóa hoặc mở kỳ' USING ERRCODE = '22023';
   END IF;
 
   SELECT s.version INTO v_found_ver
@@ -372,12 +401,14 @@ BEGIN
   END IF;
 
   PERFORM set_config('kk.expected_version', p_expected_version::text, true);
+  PERFORM set_config('kk.status_reason', v_reason, true);
   RETURN QUERY
     UPDATE public.kk_snapshots s
        SET status = p_target_status
      WHERE s.id = p_snapshot_id AND s.version = p_expected_version
     RETURNING s.id, s.status, s.version, s.period_code, s.locked_by, s.locked_at, s.unlocked_by, s.unlocked_at;
   PERFORM set_config('kk.expected_version', '', true);
+  PERFORM set_config('kk.status_reason', '', true);
 END $$;
 
 DO $$
@@ -396,8 +427,8 @@ REVOKE ALL ON FUNCTION public.kk_snapshot_counts_guard_locked() FROM PUBLIC, ano
 REVOKE ALL ON FUNCTION public.kk_live_counts_guard_locked() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.kk_snapshots_guard_status() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.kk_snapshots_audit_status() FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.kk_set_snapshot_status(uuid, text, bigint) FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.kk_set_snapshot_status(uuid, text, bigint) TO authenticated;
+REVOKE ALL ON FUNCTION public.kk_set_snapshot_status(uuid, text, bigint, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.kk_set_snapshot_status(uuid, text, bigint, text) TO authenticated;
 
 -- Gắn trigger lên kk_snapshot_counts, kk_snapshots và bảng live kk_workshop_count / kk_material_issue
 DROP TRIGGER IF EXISTS kk_snapshot_counts_guard_locked_trg ON public.kk_snapshot_counts;

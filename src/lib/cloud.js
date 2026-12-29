@@ -313,8 +313,9 @@ export function workshopCountRowUid(rec, idxInVariant = 0, totalInVariant = 1, w
   const mc = String(rec?.materialCode ?? rec?.material_code ?? '');
   const un = String(rec?.unit ?? '');
   const col = normalizedColorOf(rec);
+  const stt = rec?.sourceRowStt ?? rec?.source_row_stt ?? '';
   const ord = stableOrdinal(rec, idxInVariant, totalInVariant);
-  return deterministicUuid(`wc|${ws}|${wh}|${mc}|${un}|${col}|${ord}`);
+  return deterministicUuid(`wc|${ws}|${wh}|${mc}|${un}|${col}|${stt}|${ord}`);
 }
 
 export function materialIssueRowUid(rec, idxInVariant = 0, totalInVariant = 1, workspaceId = '') {
@@ -565,21 +566,48 @@ export function recordToRow(table, workspaceId, rec, extras = {}) {
 // ---------------------------------------------------------------------------
 // Đọc dữ liệu kk_* phân trang 1000, ném lỗi ngay khi query lỗi (không trả state thiếu)
 // ---------------------------------------------------------------------------
+export function samePayload(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) {
+    return false;
+  }
+  if (Array.isArray(a)) {
+    return a.length === b.length && a.every((item, i) => samePayload(item, b[i]));
+  }
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((k) => Object.hasOwn(b, k) && samePayload(a[k], b[k]));
+}
+
 async function fetchAllRows(client, table, workspaceId, warehouseId) {
   const rows = [];
   let pages = 0;
-  for (let from = 0; ; from += PAGE_SIZE) {
+  let total;
+  while (true) {
     let q = client
       .from(table)
-      .select('*')
+      .select('*', { count: 'exact' })
       .eq('workspace_id', workspaceId)
       .order('id', { ascending: true })
-      .range(from, from + PAGE_SIZE - 1);
+      .range(rows.length, rows.length + PAGE_SIZE - 1);
     if (warehouseId) q = q.eq('warehouse_id', warehouseId);
-    const { data, error } = await q;
+    const { data, count, error } = await q;
     pages += 1;
     if (error) throw mapSupabaseError(table, 'select', error);
-    if (!data || data.length === 0) break;
+    if (!Array.isArray(data)) {
+      throw new Error(`${table} select: dữ liệu trả về không phải mảng.`);
+    }
+    // Hỗ trợ đầy đủ exact count (bắt cả trường hợp PostgREST max-rows < PAGE_SIZE hoặc count đổi giữa trang)
+    if (Number.isInteger(count)) {
+      if ((total !== undefined && count !== total) || (!data.length && rows.length < count) || rows.length + data.length > count) {
+        throw new Error(`${table} select: số dòng thay đổi trong lúc tải (${rows.length + data.length}/${count}). Cần tải lại.`);
+      }
+      total = count;
+      rows.push(...data);
+      if (rows.length >= total) break;
+      continue;
+    }
+    // Tương thích fake client tối thiểu không trả count
+    if (data.length === 0) break;
     rows.push(...data);
     if (data.length < PAGE_SIZE) break;
   }
@@ -930,60 +958,94 @@ function isMissingTableError(error) {
   return MISSING_TABLE_CODES.has(code) || /does not exist|schema cache|404/i.test(msg);
 }
 
-async function fetchExistingKeys(client, table, workspaceId, pageSize) {
-  const keys = new Set();
-  for (let from = 0; ; from += pageSize) {
-    const { data, error } = await client
+async function fetchExistingRows(client, table, workspaceId, pageSize) {
+  const byKey = new Map();
+  let offset = 0;
+  let total;
+  while (true) {
+    const { data, count, error } = await client
       .from(table)
-      .select('id,entity_key')
+      .select('id,entity_key,payload', { count: 'exact' })
       .eq('workspace_id', workspaceId)
       .order('id', { ascending: true })
-      .range(from, from + pageSize - 1);
-    if (error) return { keys, error };
-    if (!data || data.length === 0) break;
+      .range(offset, offset + pageSize - 1);
+    if (error) return { byKey, error };
+    if (!Array.isArray(data)) {
+      return { byKey, error: new Error(`${table} select: dữ liệu trả về không phải mảng.`) };
+    }
+    if (Number.isInteger(count)) {
+      if ((total !== undefined && count !== total) || (!data.length && offset < count) || offset + data.length > count) {
+        return { byKey, error: new Error(`${table} select: số dòng thay đổi trong lúc tải (${offset + data.length}/${count}).`) };
+      }
+      total = count;
+      offset += data.length;
+      for (const r of data) {
+        if (r.entity_key) byKey.set(r.entity_key, r);
+      }
+      if (offset >= total) break;
+      continue;
+    }
+    if (data.length === 0) break;
+    offset += data.length;
     for (const r of data) {
-      if (r.entity_key) keys.add(r.entity_key);
+      if (r.entity_key) byKey.set(r.entity_key, r);
     }
     if (data.length < pageSize) break;
   }
-  return { keys, error: null };
+  return { byKey, error: null };
+}
+
+async function readLegacyByType(client, workspaceId, type, pageSize) {
+  const rows = [];
+  let total;
+  while (true) {
+    const { data, count, error } = await client
+      .from('workspace_records')
+      .select('entity_key,payload', { count: 'exact' })
+      .eq('workspace_id', workspaceId)
+      .eq('entity_type', type)
+      .order('entity_key', { ascending: true })
+      .range(rows.length, rows.length + pageSize - 1);
+    if (error) return { rows, error };
+    if (!Array.isArray(data)) {
+      return { rows, error: new Error(`workspace_records select: dữ liệu trả về không phải mảng.`) };
+    }
+    if (Number.isInteger(count)) {
+      if ((total !== undefined && count !== total) || (!data.length && rows.length < count) || rows.length + data.length > count) {
+        return { rows, error: new Error(`workspace_records select: số dòng ${type} thay đổi trong lúc đọc (${rows.length + data.length}/${count}).`) };
+      }
+      total = count;
+      rows.push(...data);
+      if (rows.length >= total) break;
+      continue;
+    }
+    if (data.length === 0) break;
+    rows.push(...data);
+    if (data.length < pageSize) break;
+  }
+  return { rows, error: null };
 }
 
 export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
   const pageSize = opts.pageSize ?? PAGE_SIZE;
   const typesToRun = Array.isArray(opts.types) && opts.types.length ? opts.types : TYPES;
-  const summary = { entities: {}, errors: [] };
+  const requirePristine = Boolean(opts.requirePristine);
+  const summary = { entities: {}, errors: [], totalSource: 0, totalExpected: opts.expectedTotalCount ?? null, sourceChanged: false };
 
   for (const type of typesToRun) {
     const table = TABLE_BY_TYPE[type];
 
     // 1. Đọc legacy workspace_records phân trang
-    const legacy = [];
-    let readFailed = false;
-    for (let from = 0; ; from += pageSize) {
-      const { data, error } = await client
-        .from('workspace_records')
-        .select('entity_key,payload')
-        .eq('workspace_id', workspaceId)
-        .eq('entity_type', type)
-        .order('entity_key', { ascending: true })
-        .range(from, from + pageSize - 1);
-      if (error) {
-        readFailed = true;
-        summary.errors.push({ type, phase: 'read_legacy', code: error.code, error: error.message || String(error) });
-        break;
-      }
-      if (!data || data.length === 0) break;
-      legacy.push(...data);
-      if (data.length < pageSize) break;
-    }
-    if (readFailed) {
-      summary.entities[type] = { source: 0, uniqueSource: 0, inserted: 0, skippedExisting: 0, target: 0, done: false, writeFailed: true };
+    const { rows: legacy, error: readErr } = await readLegacyByType(client, workspaceId, type, pageSize);
+    if (readErr) {
+      summary.errors.push({ type, phase: 'read_legacy', code: readErr.code, error: readErr.message || String(readErr) });
+      summary.entities[type] = { source: 0, uniqueSource: 0, inserted: 0, skippedExisting: 0, missing: 0, payloadMismatch: 0, target: 0, done: false, writeFailed: true };
       continue;
     }
+    summary.totalSource += legacy.length;
 
     if (legacy.length === 0) {
-      summary.entities[type] = { source: 0, uniqueSource: 0, inserted: 0, skippedExisting: 0, target: 0, done: true, skipped: true };
+      summary.entities[type] = { source: 0, uniqueSource: 0, inserted: 0, skippedExisting: 0, missing: 0, payloadMismatch: 0, target: 0, done: true, skipped: true };
       continue;
     }
 
@@ -995,16 +1057,22 @@ export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
     const prepared = assignRowUidsByVariant(type, recs, workspaceId);
 
     // 3. Đọc danh sách entity_key hiện có trong kk_* (P0-8: bỏ qua dòng đã tồn tại, KHÔNG ghi đè!)
-    const { keys: existingKeys, error: targetReadErr } = await fetchExistingKeys(client, table, workspaceId, pageSize);
+    const { byKey: existingByKey, error: targetReadErr } = await fetchExistingRows(client, table, workspaceId, pageSize);
     if (targetReadErr) {
       summary.errors.push({ type, phase: 'read_target', code: targetReadErr.code, error: targetReadErr.message || String(targetReadErr) });
-      summary.entities[type] = { source: legacy.length, uniqueSource: 0, inserted: 0, skippedExisting: 0, target: 0, done: false, writeFailed: true };
+      summary.entities[type] = { source: legacy.length, uniqueSource: 0, inserted: 0, skippedExisting: 0, missing: 0, payloadMismatch: 0, target: 0, done: false, writeFailed: true };
+      continue;
+    }
+    if (requirePristine && existingByKey.size > 0) {
+      summary.errors.push({ type, phase: 'require_pristine', error: `Bảng đích ${table} đã có ${existingByKey.size} dòng (requirePristine=true).` });
+      summary.entities[type] = { source: legacy.length, uniqueSource: 0, inserted: 0, skippedExisting: existingByKey.size, missing: 0, payloadMismatch: 0, target: existingByKey.size, done: false, writeFailed: true };
       continue;
     }
 
     // 4. Khử trùng nguồn theo kkEntityKey và CHỈ lấy dòng chưa có trong kk_*
     const uniqueByKey = new Map();
     const toInsertRows = [];
+    const insertedKeySet = new Set();
     let skippedExisting = 0;
     let mapFailed = false;
     for (const rec of prepared) {
@@ -1019,11 +1087,12 @@ export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
       const k = row.entity_key;
       if (uniqueByKey.has(k)) continue;
       uniqueByKey.set(k, row);
-      if (existingKeys.has(k)) {
+      if (existingByKey.has(k)) {
         skippedExisting += 1;
         continue;
       }
       toInsertRows.push(row);
+      insertedKeySet.add(k);
     }
 
     // 5. INSERT-only từng chunk 500 (nếu chunk đụng 23505 do chạy đồng thời -> insert từng dòng bỏ qua 23505)
@@ -1044,6 +1113,7 @@ export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
               inserted += 1;
             } else if (String(singleErr.code || '') === '23505') {
               skippedExisting += 1;
+              insertedKeySet.delete(singleRow.entity_key);
             } else {
               writeFailed = true;
               summary.errors.push({ type, phase: 'write', code: singleErr.code, error: singleErr.message || String(singleErr) });
@@ -1059,26 +1129,46 @@ export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
       }
     }
 
-    // 6. Đọc lại entity_key thực tế trong kk_* để xác nhận từng khóa nguồn (P0-7!)
-    const { keys: afterKeys, error: verifyErr } = await fetchExistingKeys(client, table, workspaceId, pageSize);
+    // 6. Đọc lại kk_* xác nhận từng khóa VÀ đối chiếu sâu samePayload cho các dòng mới chèn (học từ Devin PR #3)
+    const { byKey: afterByKey, error: verifyErr } = await fetchExistingRows(client, table, workspaceId, pageSize);
     if (verifyErr) {
       writeFailed = true;
       summary.errors.push({ type, phase: 'verify_target', code: verifyErr.code, error: verifyErr.message || String(verifyErr) });
     }
     let missingCount = 0;
+    let payloadMismatchCount = 0;
     if (!verifyErr) {
-      for (const k of uniqueByKey.keys()) {
-        if (!afterKeys.has(k)) missingCount += 1;
+      for (const [k, expectedRow] of uniqueByKey.entries()) {
+        const saved = afterByKey.get(k);
+        if (!saved) {
+          missingCount += 1;
+          continue;
+        }
+        if (insertedKeySet.has(k) && expectedRow.payload !== undefined && !samePayload(saved.payload ?? {}, expectedRow.payload)) {
+          payloadMismatchCount += 1;
+        }
       }
     } else {
       missingCount = uniqueByKey.size;
     }
 
-    const uniqueSourceCount = uniqueByKey.size;
-    const targetCount = verifyErr ? existingKeys.size : afterKeys.size;
-    const done = !writeFailed && missingCount === 0;
+    // 7. Đọc lại nguồn legacy để phát hiện thay đổi trong lúc di trú (học từ Devin PR #3)
+    let entitySourceChanged = false;
+    const { rows: legacyAfter, error: reReadErr } = await readLegacyByType(client, workspaceId, type, pageSize);
+    if (reReadErr) {
+      writeFailed = true;
+      summary.errors.push({ type, phase: 'reread_legacy', code: reReadErr.code, error: reReadErr.message || String(reReadErr) });
+    } else if (!samePayload(legacy, legacyAfter)) {
+      entitySourceChanged = true;
+      summary.sourceChanged = true;
+      summary.errors.push({ type, phase: 'source_changed', error: `Nguồn legacy ${type} thay đổi trong lúc chuyển. Cần kiểm tra lại.` });
+    }
 
-    // 7. Ghi kk_migration_log (KHÔNG xóa workspace_records; KHÔNG mark done nếu writeFailed hoặc thiếu khóa)
+    const uniqueSourceCount = uniqueByKey.size;
+    const targetCount = verifyErr ? existingByKey.size : afterByKey.size;
+    const done = !writeFailed && missingCount === 0 && payloadMismatchCount === 0 && !entitySourceChanged;
+
+    // 8. Ghi kk_migration_log (KHÔNG xóa workspace_records; KHÔNG mark done nếu ghi lỗi/thiếu khóa/lệch payload/nguồn đổi)
     const { error: logErr } = await client
       .from('kk_migration_log')
       .upsert(
@@ -1102,10 +1192,20 @@ export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
       inserted,
       skippedExisting,
       missing: missingCount,
+      payloadMismatch: payloadMismatchCount,
+      sourceChanged: entitySourceChanged,
       target: targetCount,
       writeFailed,
       done,
     };
+  }
+
+  if (Number.isInteger(opts.expectedTotalCount) && summary.totalSource !== opts.expectedTotalCount) {
+    summary.errors.push({
+      type: '*',
+      phase: 'expected_total_count',
+      error: `Tổng dòng legacy đọc được (${summary.totalSource}) khác expectedTotalCount (${opts.expectedTotalCount}).`,
+    });
   }
 
   return summary;

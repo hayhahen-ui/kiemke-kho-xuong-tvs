@@ -122,12 +122,17 @@ export async function saveSnapshotCounts(client, workspaceId, snapshotId, rows) 
   return { count: inserted };
 }
 
-async function setSnapshotStatus(client, snapshotId, targetStatus, expectedVersion) {
+async function setSnapshotStatus(client, snapshotId, targetStatus, expectedVersion, reason) {
+  const trimmedReason = String(reason ?? '').trim();
+  if (!trimmedReason) {
+    throw new Error('Cần ghi lý do khi khóa hoặc mở khóa kỳ kiểm kê.');
+  }
   if (typeof client.rpc === 'function') {
     const { data, error } = await client.rpc('kk_set_snapshot_status', {
       p_snapshot_id: snapshotId,
       p_target_status: targetStatus,
       p_expected_version: expectedVersion,
+      p_reason: trimmedReason,
     });
     if (error) {
       const mapped = mapSupabaseError('kk_snapshots', 'update', error);
@@ -162,12 +167,12 @@ async function setSnapshotStatus(client, snapshotId, targetStatus, expectedVersi
   return { snapshot: data, disclaimer: SNAPSHOT_DISCLAIMER };
 }
 
-export async function lockSnapshot(client, snapshotId, expectedVersion) {
-  return setSnapshotStatus(client, snapshotId, SNAPSHOT_STATUS.LOCKED, expectedVersion);
+export async function lockSnapshot(client, snapshotId, expectedVersion, reason = 'Chốt và khóa kỳ kiểm kê') {
+  return setSnapshotStatus(client, snapshotId, SNAPSHOT_STATUS.LOCKED, expectedVersion, reason);
 }
 
-export async function unlockSnapshot(client, snapshotId, expectedVersion) {
-  return setSnapshotStatus(client, snapshotId, SNAPSHOT_STATUS.OPEN, expectedVersion);
+export async function unlockSnapshot(client, snapshotId, expectedVersion, reason = 'Mở khóa kỳ để điều chỉnh có kiểm soát') {
+  return setSnapshotStatus(client, snapshotId, SNAPSHOT_STATUS.OPEN, expectedVersion, reason);
 }
 
 export async function exportSnapshotMeta(client, snapshotId) {

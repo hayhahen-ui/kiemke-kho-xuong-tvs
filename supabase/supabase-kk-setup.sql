@@ -190,7 +190,7 @@ CREATE TABLE IF NOT EXISTS public.kk_workshop_count (
   unit             text NOT NULL,
   normalized_color text NOT NULL DEFAULT '',
   row_uid          uuid NOT NULL DEFAULT gen_random_uuid(),
-  qty              numeric,
+  qty              numeric CONSTRAINT kk_workshop_count_qty_nonneg_chk CHECK (qty IS NULL OR qty >= 0),
   payload          jsonb NOT NULL DEFAULT '{}'::jsonb,
   version          bigint NOT NULL DEFAULT 1,
   created_at       timestamptz NOT NULL DEFAULT now(),
@@ -198,6 +198,17 @@ CREATE TABLE IF NOT EXISTS public.kk_workshop_count (
   UNIQUE (workspace_id, entity_key),
   UNIQUE (workspace_id, warehouse_id, material_code, unit, normalized_color, row_uid)
 );
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conrelid = 'public.kk_workshop_count'::regclass
+       AND conname = 'kk_workshop_count_qty_nonneg_chk'
+  ) THEN
+    ALTER TABLE public.kk_workshop_count
+      ADD CONSTRAINT kk_workshop_count_qty_nonneg_chk CHECK (qty IS NULL OR qty >= 0);
+  END IF;
+END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS kk_workshop_count_rowuid_uidx
   ON public.kk_workshop_count (row_uid);
 
@@ -481,6 +492,10 @@ BEGIN
        OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
       RAISE EXCEPTION 'kk_bom_guard_dinh_muc: dinh_muc chỉ sửa rate/received_warehouse_id/cong_doan'
         USING ERRCODE = '42501';
+    END IF;
+    IF NEW.rate IS NULL OR NEW.rate <= 0 THEN
+      RAISE EXCEPTION 'kk_bom_guard_dinh_muc: rate phải là số dương (> 0)'
+        USING ERRCODE = '22023';
     END IF;
   END IF;
   RETURN NEW;

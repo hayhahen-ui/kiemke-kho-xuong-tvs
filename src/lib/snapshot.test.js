@@ -288,9 +288,12 @@ test('P0-4/P0-6: lockSnapshot/unlockSnapshot use kk_set_snapshot_status RPC and 
       };
     },
   };
-  await assert.rejects(() => lockSnapshot(client, 's1', 1), (e) => e instanceof ConflictError);
+  await assert.rejects(() => lockSnapshot(client, 's1', 1, '   '), /lý do/);
+  await assert.rejects(() => lockSnapshot(client, 's1', 1, 'Chốt thử v1'), (e) => e instanceof ConflictError);
   assert.equal(calls[0].name, 'kk_set_snapshot_status');
-  const res = await lockSnapshot(client, 's1', 2);
+  assert.equal(calls[0].args.p_reason, 'Chốt thử v1');
+  const res = await lockSnapshot(client, 's1', 2, 'Chốt kỳ tháng 12');
   assert.equal(res.snapshot.status, 'locked');
   assert.equal(res.snapshot.version, 3);
+  assert.equal(calls[1].args.p_reason, 'Chốt kỳ tháng 12');
 });

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import ExcelJS from 'exceljs';
 import {
   ConflictError,
   RlsError,
@@ -18,12 +19,15 @@ import {
   migrateLegacyRecords,
   recordToRow,
   rowToRecord,
+  samePayload,
   saveKkRecords,
   startKkPolling,
   stateFingerprint,
   updateBomAsDinhMuc,
   workshopCountRowUid,
 } from './cloud.js';
+import { migrateLegacy } from './migrate.js';
+import { applyManualCount, compareSnapshotCounts, readWorkshopCounts } from './inventory-snapshot.js';
 
 // Fake Supabase client in-memory (CHỈ mô phỏng logic client; RLS/trigger thật test riêng trên Postgres/Supabase)
 function createMemoryKkClient(opts = {}) {
@@ -659,3 +663,257 @@ test('P0-9: startKkPolling reports status failure/recovery and stateFingerprint 
   assert.equal(statuses.at(-1), true);
   assert.equal(handle.getStatus().consecutiveErrors, 0);
 });
+
+test('PR3: samePayload deep compares objects and arrays regardless of key order', () => {
+  assert.equal(samePayload({ a: 1, b: { c: 2, d: [3, 4] } }, { b: { d: [3, 4], c: 2 }, a: 1 }), true);
+  assert.equal(samePayload({ a: 1, b: 2 }, { a: 1, b: 3 }), false);
+  assert.equal(samePayload({ a: 1 }, { a: 1, b: undefined }), false);
+  assert.equal(samePayload([1, 2], { 0: 1, 1: 2 }), false);
+  assert.equal(samePayload(null, {}), false);
+});
+
+test('PR3: loadKkRecords handles PostgREST max-rows < 1000 via exact count and throws on count drift', async () => {
+  const makePagedClient = ({ maxRows, drift }) => {
+    const allMaterials = Array.from({ length: 1200 }, (_, i) => ({
+      id: `id-${String(i).padStart(4, '0')}`,
+      workspace_id: 'ws-1',
+      warehouse_id: '',
+      entity_key: String(i + 1),
+      material_code: `M${i}`,
+      unit: 'MÉT',
+      payload: { catalogNo: i + 1 },
+      version: 1,
+    }));
+    let materialCalls = 0;
+    return {
+      from(table) {
+        const st = { table, range: [0, 999] };
+        const api = {
+          select() { return api; },
+          eq() { return api; },
+          order() { return api; },
+          range(a, b) { st.range = [a, b]; return api; },
+          then(resolve, reject) {
+            Promise.resolve().then(() => {
+              if (st.table !== 'kk_material') return { data: [], count: 0, error: null };
+              materialCalls += 1;
+              const start = st.range[0];
+              const end = Math.min(st.range[1] + 1, start + maxRows);
+              const count = drift && materialCalls > 1 ? allMaterials.length + 1 : allMaterials.length;
+              return { data: allMaterials.slice(start, end), count, error: null };
+            }).then(resolve, reject);
+          },
+        };
+        return api;
+      },
+    };
+  };
+
+  const loaded = await loadKkRecords(makePagedClient({ maxRows: 250, drift: false }), 'ws-1');
+  assert.equal(loaded.materials.length, 1200);
+  assert.equal(loaded.__meta.pages.material, 5);
+
+  await assert.rejects(
+    () => loadKkRecords(makePagedClient({ maxRows: 500, drift: true }), 'ws-1'),
+    /số dòng thay đổi trong lúc tải/,
+  );
+});
+
+test('PR3: workshopCountRowUid distinguishes colorless rows by sourceRowStt with valid UUIDs', () => {
+  const r1 = { warehouseId: 'LAF', materialCode: '003420', unit: 'MÉT', materialColor: '', sourceRowStt: '12' };
+  const r2 = { warehouseId: 'LAF', materialCode: '003420', unit: 'MÉT', materialColor: '', sourceRowStt: '19' };
+  const uid1 = workshopCountRowUid(r1, 0, 1, 'ws-1');
+  const uid2 = workshopCountRowUid(r2, 0, 1, 'ws-1');
+  assert.equal(isValidUuid(uid1), true);
+  assert.equal(isValidUuid(uid2), true);
+  assert.notEqual(uid1, uid2);
+  assert.equal(uid1, workshopCountRowUid({ ...r1 }, 5, 1, 'ws-1'));
+});
+
+test('PR3: migrateLegacy validates expectedTotalCount, requirePristine, payloadMismatch, sourceChanged, and already-matched rerun', async () => {
+  // 1. expectedTotalCount mismatch
+  {
+    const client = createMemoryKkClient();
+    client.db.set('workspace_records', [
+      { workspace_id: 'ws-1', entity_type: 'material', entity_key: '1', payload: { catalogNo: 1, materialCode: 'M1' } },
+    ]);
+    await assert.rejects(
+      () => migrateLegacy(client, 'ws-1', { expectedTotalCount: 2, types: ['material'] }),
+      /expectedTotalCount/,
+    );
+  }
+
+  // 2. requirePristine rejects non-empty target
+  {
+    const client = createMemoryKkClient();
+    client.db.set('workspace_records', [
+      { workspace_id: 'ws-1', entity_type: 'material', entity_key: '1', payload: { catalogNo: 1, materialCode: 'M1' } },
+    ]);
+    client.db.set('kk_material', [
+      { id: 'old', workspace_id: 'ws-1', warehouse_id: '', entity_key: '1', payload: { catalogNo: 1, materialCode: 'M1' }, version: 1 },
+    ]);
+    await assert.rejects(
+      () => migrateLegacy(client, 'ws-1', { expectedTotalCount: 1, requirePristine: true, types: ['material'] }),
+      /requirePristine/,
+    );
+  }
+
+  // 3. Successful migrate then already-matched rerun
+  {
+    const client = createMemoryKkClient();
+    client.db.set('workspace_records', [
+      { workspace_id: 'ws-1', entity_type: 'material', entity_key: '1', payload: { catalogNo: 1, materialCode: 'M1' } },
+    ]);
+    const first = await migrateLegacy(client, 'ws-1', { expectedTotalCount: 1, requirePristine: true, types: ['material'] });
+    assert.equal(first.status, 'migrated');
+    assert.equal(first.totalInserted, 1);
+    const second = await migrateLegacy(client, 'ws-1', { expectedTotalCount: 1, types: ['material'] });
+    assert.equal(second.status, 'already-matched');
+    assert.equal(second.totalInserted, 0);
+    assert.equal(second.totalSkippedExisting, 1);
+  }
+
+  // 4. payloadMismatch detected during read-back
+  {
+    const db = { workspace_records: [{ workspace_id: 'ws-1', entity_type: 'material', entity_key: '1', payload: { catalogNo: 1, materialCode: 'M1' } }], kk_material: [], kk_migration_log: [] };
+    const client = {
+      from(table) {
+        const st = { table, op: 'select', payload: null };
+        const api = {
+          select() { return api; },
+          eq() { return api; },
+          order() { return api; },
+          range() { return api; },
+          insert(rows) {
+            st.op = 'insert';
+            // Corrupted payload persisted to target!
+            db.kk_material.push(...rows.map((r) => ({ ...r, id: 'm1', payload: { ...r.payload, materialCode: 'CORRUPTED' } })));
+            return api;
+          },
+          upsert(row) { st.op = 'upsert'; db.kk_migration_log.push(row); return api; },
+          then(resolve, reject) {
+            Promise.resolve().then(() => {
+              if (st.op === 'insert') return { data: db.kk_material.map((r) => ({ id: r.id, version: 1, entity_key: r.entity_key })), error: null };
+              if (st.op === 'upsert') return { data: null, error: null };
+              return { data: db[st.table] || [], error: null };
+            }).then(resolve, reject);
+          },
+        };
+        return api;
+      },
+    };
+    const summary = await migrateLegacyRecords(client, 'ws-1', { types: ['material'], expectedTotalCount: 1 });
+    assert.equal(summary.entities.material.payloadMismatch, 1);
+    assert.equal(summary.entities.material.done, false);
+  }
+
+  // 5. sourceChanged detected on legacy re-read
+  {
+    let legacyReads = 0;
+    const target = [];
+    const client = {
+      from(table) {
+        const st = { table, op: 'select' };
+        const api = {
+          select() { return api; },
+          eq() { return api; },
+          order() { return api; },
+          range() { return api; },
+          insert(rows) { st.op = 'insert'; target.push(...rows.map((r) => ({ ...r, id: 'm1' }))); return api; },
+          upsert() { st.op = 'upsert'; return api; },
+          then(resolve, reject) {
+            Promise.resolve().then(() => {
+              if (st.op === 'insert') return { data: target.map((r) => ({ id: r.id, version: 1, entity_key: r.entity_key })), error: null };
+              if (st.op === 'upsert') return { data: null, error: null };
+              if (st.table === 'workspace_records') {
+                legacyReads += 1;
+                return {
+                  data: [{
+                    workspace_id: 'ws-1',
+                    entity_type: 'material',
+                    entity_key: '1',
+                    payload: { catalogNo: 1, materialCode: legacyReads === 1 ? 'M1' : 'M1-CHANGED' },
+                  }],
+                  error: null,
+                };
+              }
+              return { data: target, error: null };
+            }).then(resolve, reject);
+          },
+        };
+        return api;
+      },
+    };
+    const summary = await migrateLegacyRecords(client, 'ws-1', { types: ['material'], expectedTotalCount: 1 });
+    assert.equal(summary.sourceChanged, true);
+    assert.equal(summary.entities.material.done, false);
+  }
+});
+
+test('PR3: compareSnapshotCounts sums duplicate counts (preserving null), exposes countColor, and applyManualCount rejects ambiguous matches while keeping row_uid', () => {
+  const result = {
+    hasSource: true,
+    orderCount: 1,
+    unmapped: [],
+    summary: [
+      { materialCode: 'M1', materialColor: '', unit: 'MÉT', quantity: 10 },
+      { materialCode: 'M2', materialColor: '', unit: 'MÉT', quantity: 5 },
+    ],
+  };
+  const counts = [
+    { warehouseId: 'LAF', materialCode: 'M1', materialColor: '', unit: 'MÉT', quantity: 4, row_uid: '11111111-1111-4111-8111-111111111111' },
+    { warehouseId: 'LAF', materialCode: 'M1', materialColor: '', unit: 'MÉT', quantity: 7, row_uid: '22222222-2222-4222-8222-222222222222' },
+    { warehouseId: 'LAF', materialCode: 'M2', materialColor: '', unit: 'MÉT', quantity: null, row_uid: '33333333-3333-4333-8333-333333333333' },
+    { warehouseId: 'LAF', materialCode: 'M2', materialColor: '', unit: 'MÉT', quantity: null, row_uid: '44444444-4444-4444-8444-444444444444' },
+  ];
+  const compared = compareSnapshotCounts(result, counts, 'LAF');
+  const m1 = compared.find((r) => r.materialCode === 'M1');
+  const m2 = compared.find((r) => r.materialCode === 'M2');
+  assert.equal(m1.actual, 11);
+  assert.equal(m1.countColor, '');
+  assert.equal(m2.actual, null);
+
+  // Ambiguous duplicate matches blocked
+  const dupRes = applyManualCount(counts, 'LAF', { materialCode: 'M1', materialColor: '', unit: 'MÉT' }, '12');
+  assert.match(dupRes.error, /Nhiều dòng đếm/);
+
+  // Single match preserves row_uid
+  const single = [{ warehouseId: 'LAF', materialCode: 'M1', materialColor: '', unit: 'MÉT', quantity: 4, row_uid: '11111111-1111-4111-8111-111111111111' }];
+  const updated = applyManualCount(single, 'LAF', { materialCode: 'M1', materialColor: '', unit: 'MÉT' }, '9');
+  assert.equal(updated.rows[0].quantity, 9);
+  assert.equal(updated.rows[0].row_uid, '11111111-1111-4111-8111-111111111111');
+});
+
+test('PR3: readWorkshopCounts keeps colorless rows separated by sourceRowStt', async () => {
+  const wb = new ExcelJS.Workbook();
+  const cat = wb.addWorksheet('1_Danh_Muc_Va_Ma_Tran_BOM');
+  cat.getCell(6, 1).value = 1;
+  cat.getCell(6, 3).value = '003420';
+  cat.getCell(6, 4).value = 'Vải test';
+  cat.getCell(6, 5).value = 'Dùng chung';
+  cat.getCell(6, 6).value = 'MÉT';
+  cat.getCell(7, 1).value = 2;
+  cat.getCell(7, 3).value = '003420';
+  cat.getCell(7, 4).value = 'Vải test';
+  cat.getCell(7, 5).value = 'Dùng chung';
+  cat.getCell(7, 6).value = 'MÉT';
+
+  for (const sheetName of ['2_Kho_Hoa_Mau', '3_Kho_Xuong_LAF', '4_Kho_Xuong_LVF']) {
+    const s = wb.addWorksheet(sheetName);
+    s.getCell(16, 2).value = 'STT DANH MỤC';
+    s.getCell(16, 13).value = 'KIỂM KÊ THỰC TẾ';
+    if (sheetName === '3_Kho_Xuong_LAF') {
+      s.getCell(17, 2).value = 1;
+      s.getCell(17, 13).value = 10;
+      s.getCell(18, 2).value = 2;
+      s.getCell(18, 13).value = 25;
+    }
+  }
+  const buf = await wb.xlsx.writeBuffer();
+  const fakeFile = { arrayBuffer: async () => buf };
+  const parsed = await readWorkshopCounts(fakeFile);
+  assert.equal(parsed.rows.length, 2);
+  assert.deepEqual(parsed.rows.map((r) => r.sourceRowStt).sort(), ['1', '2']);
+  assert.deepEqual(parsed.rows.map((r) => r.quantity).sort((a, b) => a - b), [10, 25]);
+});
+
