@@ -341,7 +341,7 @@ test('real-data-bundle.json maps cleanly to unique kk_* entity keys with zero co
   }
 });
 
-test('saveKkRecords: optimistic locking inserts v1, updates v1->v2 without version in body, rejects stale v1', async () => {
+test('saveKkRecords: optimistic locking inserts v1, updates v1->v2 with version in fallback body, rejects stale v1', async () => {
   const client = createMemoryKkClient();
   const ins = await saveKkRecords(client, 'ws-1', {
     materials: [{ catalogNo: 10, materialCode: 'M10', unit: 'MÉT' }],
@@ -352,7 +352,8 @@ test('saveKkRecords: optimistic locking inserts v1, updates v1->v2 without versi
     materials: [{ catalogNo: 10, materialCode: 'M10', unit: 'MÉT', note: 'v2', version: 1 }],
   }, { changedTypes: ['material'] });
   assert.equal(upd.results[0].version, 2);
-  assert.equal('version' in client.updateBodies[0].body, false);
+  // P0-4: fallback path phải gửi version = expectedVersion để DB trigger kk_bump_version kiểm tra 40001
+  assert.equal(client.updateBodies[0].body.version, 1);
 
   await assert.rejects(
     () => saveKkRecords(client, 'ws-1', {
@@ -397,7 +398,7 @@ test('saveKkRecords: blocks duplicate explicit keys, maps 23505 to ConflictError
   assert.match(friendlyErrorMessage(caught), /kk_material/);
 });
 
-test('updateBomAsDinhMuc sends only allowed columns and rowToRecord overlays typed columns over payload', async () => {
+test('updateBomAsDinhMuc sends only allowed columns (+version) and rowToRecord overlays typed columns over payload', async () => {
   const client = createMemoryKkClient();
   const bom = { catalogNo: 1, plant: 'LAF', warehouseId: 'LAF', productKey: 'MOD_BLK', rate: 1.5 };
   await saveKkRecords(client, 'ws-1', { bom: [bom] }, { changedTypes: ['bom'] });
@@ -409,7 +410,7 @@ test('updateBomAsDinhMuc sends only allowed columns and rowToRecord overlays typ
     materialCode: 'MUST_BE_IGNORED',
   });
   const lastUpdate = client.updateBodies.at(-1).body;
-  assert.deepEqual(Object.keys(lastUpdate).sort(), ['cong_doan', 'rate', 'received_warehouse_id']);
+  assert.deepEqual(Object.keys(lastUpdate).sort(), ['cong_doan', 'rate', 'received_warehouse_id', 'version']);
 
   const loaded = await loadKkRecords(client, 'ws-1');
   assert.equal(loaded.bom[0].rate, 2.25);
@@ -566,4 +567,95 @@ test('property test: 200 shuffled batches of colorless & colored rows never coll
     const keySet = new Set(out.map((r) => kkEntityKey('workshop_count', r)));
     assert.deepEqual(keySet, refSet);
   }
+});
+
+test('P0-7: migrateLegacyRecords NEVER marks done=true when write fails even if target already has rows', async () => {
+  const client = createMemoryKkClient();
+  client.db.set('workspace_records', [
+    { workspace_id: 'ws-1', entity_type: 'material', entity_key: '1', payload: { catalogNo: 1, materialCode: 'M1', unit: 'MÉT' } },
+    { workspace_id: 'ws-1', entity_type: 'material', entity_key: '2', payload: { catalogNo: 2, materialCode: 'M2', unit: 'MÉT' } },
+  ]);
+  // Target đã có 2 dòng khác -> count >= source, nhưng dòng khóa '2' chưa có và ghi lỗi!
+  client.db.set('kk_material', [
+    { id: 'x1', workspace_id: 'ws-1', warehouse_id: '', entity_key: '10', payload: { catalogNo: 10 }, version: 1 },
+    { id: 'x2', workspace_id: 'ws-1', warehouse_id: '', entity_key: '11', payload: { catalogNo: 11 }, version: 1 },
+  ]);
+  client.setForceInsertError({ code: '500', message: 'disk full' });
+
+  const summary = await migrateLegacyRecords(client, 'ws-1', { types: ['material'] });
+  assert.equal(summary.entities.material.writeFailed, true);
+  assert.equal(summary.entities.material.done, false);
+  const logRow = client.db.get('kk_migration_log').find((r) => r.entity_type === 'material');
+  assert.equal(logRow.done, false);
+  assert.equal(logRow.migrated_at, null);
+});
+
+test('P0-8: migrateLegacyRecords rerun is insert-only and NEVER overwrites newer cloud records', async () => {
+  const client = createMemoryKkClient();
+  client.db.set('workspace_records', [
+    { workspace_id: 'ws-1', entity_type: 'material', entity_key: '1', payload: { catalogNo: 1, materialCode: 'M1', note: 'OLD-LEGACY' } },
+    { workspace_id: 'ws-1', entity_type: 'material', entity_key: '2', payload: { catalogNo: 2, materialCode: 'M2', note: 'NEW-FROM-LEGACY' } },
+  ]);
+  client.db.set('kk_material', [
+    { id: 'c1', workspace_id: 'ws-1', warehouse_id: '', entity_key: '1', material_code: 'M1', payload: { catalogNo: 1, materialCode: 'M1', note: 'CLOUD-EDITED-V5' }, version: 5 },
+  ]);
+
+  const summary = await migrateLegacyRecords(client, 'ws-1', { types: ['material'] });
+  assert.equal(summary.entities.material.skippedExisting, 1);
+  assert.equal(summary.entities.material.inserted, 1);
+  assert.equal(summary.entities.material.done, true);
+
+  const row1 = client.db.get('kk_material').find((r) => r.entity_key === '1');
+  assert.equal(row1.version, 5);
+  assert.equal(row1.payload.note, 'CLOUD-EDITED-V5');
+  const row2 = client.db.get('kk_material').find((r) => r.entity_key === '2');
+  assert.equal(row2.payload.note, 'NEW-FROM-LEGACY');
+});
+
+test('P0-4 RPC & P0-5 period lock error mapping', async () => {
+  const calls = [];
+  const rpcClient = createMemoryKkClient();
+  rpcClient.rpc = async (name, args) => {
+    calls.push({ name, args });
+    if (args.p_expected_version === 1) {
+      return { data: null, error: { code: '40001', message: 'kk_version_conflict' } };
+    }
+    return { data: [{ id: 'r1', entity_key: args.p_entity_key, version: args.p_expected_version + 1 }], error: null };
+  };
+  await assert.rejects(
+    () => saveKkRecords(rpcClient, 'ws-1', { materials: [{ catalogNo: 1, materialCode: 'M1', version: 1 }] }, { changedTypes: ['material'] }),
+    (err) => err instanceof ConflictError,
+  );
+  assert.equal(calls[0].name, 'kk_update_versioned');
+
+  const ok = await saveKkRecords(rpcClient, 'ws-1', { materials: [{ catalogNo: 1, materialCode: 'M1', version: 2 }] }, { changedTypes: ['material'] });
+  assert.equal(ok.results[0].version, 3);
+
+  const lockErr = new RlsError('kk_workshop_count', 'insert', '42501', 'kk_period_locked: kỳ kiểm kê hiện tại của kho LAF đang khóa');
+  assert.match(friendlyErrorMessage(lockErr), /đang khóa/);
+});
+
+test('P0-9: startKkPolling reports status failure/recovery and stateFingerprint tracks inventory version & dates', async () => {
+  const s1 = { inventory: { 'LAF|1': { id: 'a', version: 1 } }, workshopCounts: { rows: [], dates: { LAF: '2026-12-01' }, warnings: [] } };
+  const s2 = { inventory: { 'LAF|1': { id: 'a', version: 2 } }, workshopCounts: { rows: [], dates: { LAF: '2026-12-01' }, warnings: [] } };
+  const s3 = { inventory: { 'LAF|1': { id: 'a', version: 1 } }, workshopCounts: { rows: [], dates: { LAF: '2026-12-02' }, warnings: [] } };
+  assert.notEqual(stateFingerprint(s1), stateFingerprint(s2));
+  assert.notEqual(stateFingerprint(s1), stateFingerprint(s3));
+
+  const client = createMemoryKkClient();
+  let fail = true;
+  client.setFailOn(() => (fail ? { code: 'NET', message: 'net down' } : null));
+  const statuses = [];
+  const handle = startKkPolling(client, 'ws-1', null, () => {}, {
+    intervalMs: 15,
+    maxBackoffMs: 40,
+    onStatusChange: (st) => statuses.push(st.ok),
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  fail = false;
+  await new Promise((r) => setTimeout(r, 55));
+  handle.stop();
+  assert.equal(statuses[0], false);
+  assert.equal(statuses.at(-1), true);
+  assert.equal(handle.getStatus().consecutiveErrors, 0);
 });

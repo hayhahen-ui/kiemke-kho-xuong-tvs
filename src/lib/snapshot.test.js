@@ -8,6 +8,7 @@ import {
   createSnapshot,
   exportSnapshotMeta,
   isCountEditable,
+  latestSnapshotForWarehouse,
   lockSnapshot,
   lockedMessage,
   saveSnapshotCounts,
@@ -259,4 +260,37 @@ test('createSnapshotWorkbook writes verbatim disclaimer into ThongTin sheet', as
   const texts = [];
   info.eachRow((row) => texts.push(String(row.getCell(2).value || '')));
   assert.ok(texts.includes(SNAPSHOT_DISCLAIMER));
+});
+
+test('P0-5: latestSnapshotForWarehouse picks latest period per warehouse', () => {
+  const snaps = [
+    { id: 's1', warehouse_ids: ['LAF', 'LVF'], cutoff_at: '2026-11-30T00:00:00Z', created_at: '2026-11-30T01:00:00Z', status: 'locked' },
+    { id: 's2', warehouse_ids: ['LAF'], cutoff_at: '2026-12-15T00:00:00Z', created_at: '2026-12-15T01:00:00Z', status: 'open' },
+  ];
+  assert.equal(latestSnapshotForWarehouse(snaps, 'LAF').id, 's2');
+  assert.equal(latestSnapshotForWarehouse(snaps, 'LAF').status, 'open');
+  assert.equal(latestSnapshotForWarehouse(snaps, 'LVF').id, 's1');
+  assert.equal(latestSnapshotForWarehouse(snaps, 'LVF').status, 'locked');
+  assert.equal(latestSnapshotForWarehouse(snaps, 'HOA_MAU_LAF'), null);
+});
+
+test('P0-4/P0-6: lockSnapshot/unlockSnapshot use kk_set_snapshot_status RPC and map 40001 to ConflictError', async () => {
+  const calls = [];
+  const client = {
+    async rpc(name, args) {
+      calls.push({ name, args });
+      if (args.p_expected_version === 1) {
+        return { data: null, error: { code: '40001', message: 'kk_version_conflict' } };
+      }
+      return {
+        data: [{ id: args.p_snapshot_id, status: args.p_target_status, version: args.p_expected_version + 1, period_code: 'KY-1' }],
+        error: null,
+      };
+    },
+  };
+  await assert.rejects(() => lockSnapshot(client, 's1', 1), (e) => e instanceof ConflictError);
+  assert.equal(calls[0].name, 'kk_set_snapshot_status');
+  const res = await lockSnapshot(client, 's1', 2);
+  assert.equal(res.snapshot.status, 'locked');
+  assert.equal(res.snapshot.version, 3);
 });

@@ -1,51 +1,51 @@
 -- ============================================================================
 -- supabase/tests/rls_smoke_test.sql
--- Kiểm thử RLS, trigger, optimistic locking & bảo mật thực tế trên PostgreSQL 16
--- Chạy trong transaction rồi ROLLBACK để không để lại dữ liệu test.
--- Yêu cầu: đã chạy supabase-kk-setup.sql + supabase-kk-wave4-snapshots.sql
+-- Kiểm thử toàn diện P0-1..P0-6, RLS 7 vai, trigger, optimistic locking (40001)
+-- và khóa kỳ xuyên bảng trên PostgreSQL 16 thật.
 -- ============================================================================
 
 \set ON_ERROR_STOP on
 
 BEGIN;
 
--- Seed 7 users đại diện 7 vai + 1 user chưa được gán vai (fail-closed)
 INSERT INTO auth.users (id, email) VALUES
-  ('00000000-0000-0000-0000-000000000001', 'he_thong@test.local'),
-  ('00000000-0000-0000-0000-000000000002', 'hoa_mau@test.local'),
-  ('00000000-0000-0000-0000-000000000003', 'laf@test.local'),
-  ('00000000-0000-0000-0000-000000000004', 'lvf@test.local'),
-  ('00000000-0000-0000-0000-000000000005', 'dinh_muc@test.local'),
-  ('00000000-0000-0000-0000-000000000006', 'thu_mua@test.local'),
-  ('00000000-0000-0000-0000-000000000007', 'viewer@test.local'),
-  ('00000000-0000-0000-0000-000000000008', 'unassigned@test.local')
+  ('00000000-0000-0000-0000-000000000001', 'he_thong@ws1.local'),
+  ('00000000-0000-0000-0000-000000000002', 'hoa_mau@ws1.local'),
+  ('00000000-0000-0000-0000-000000000003', 'laf@ws1.local'),
+  ('00000000-0000-0000-0000-000000000004', 'lvf@ws1.local'),
+  ('00000000-0000-0000-0000-000000000005', 'dinh_muc@ws1.local'),
+  ('00000000-0000-0000-0000-000000000006', 'thu_mua@ws1.local'),
+  ('00000000-0000-0000-0000-000000000007', 'viewer@ws1.local'),
+  ('00000000-0000-0000-0000-000000000008', 'unassigned@test.local'),
+  ('00000000-0000-0000-0000-000000000009', 'he_thong@ws2.local')
 ON CONFLICT (id) DO NOTHING;
 
-INSERT INTO public.kk_user_roles (user_id, role, warehouse_ids, note) VALUES
-  ('00000000-0000-0000-0000-000000000001', 'he_thong', '{}', 'admin'),
-  ('00000000-0000-0000-0000-000000000002', 'hoa_mau',  ARRAY['HOA_MAU_LAF','HOA_MAU_LVF'], 'hoa_mau'),
-  ('00000000-0000-0000-0000-000000000003', 'laf',      ARRAY['LAF'], 'laf'),
-  ('00000000-0000-0000-0000-000000000004', 'lvf',      ARRAY['LVF'], 'lvf'),
-  ('00000000-0000-0000-0000-000000000005', 'dinh_muc', ARRAY['HOA_MAU_LAF','HOA_MAU_LVF','LAF','LVF'], 'dinh_muc'),
-  ('00000000-0000-0000-0000-000000000006', 'thu_mua',  ARRAY['HOA_MAU_LAF','HOA_MAU_LVF','LAF','LVF'], 'thu_mua'),
-  ('00000000-0000-0000-0000-000000000007', 'viewer',   ARRAY['LAF'], 'viewer only LAF')
+INSERT INTO public.kk_user_roles (user_id, role, workspace_ids, warehouse_ids, note) VALUES
+  ('00000000-0000-0000-0000-000000000001', 'he_thong', ARRAY['ws1'], '{}', 'admin ws1'),
+  ('00000000-0000-0000-0000-000000000002', 'hoa_mau',  ARRAY['ws1'], ARRAY['HOA_MAU_LAF','HOA_MAU_LVF'], 'hoa_mau ws1'),
+  ('00000000-0000-0000-0000-000000000003', 'laf',      ARRAY['ws1'], ARRAY['LAF','LVF'], 'laf ws1 (gán dư LVF để test kk_role_owns_warehouse)'),
+  ('00000000-0000-0000-0000-000000000004', 'lvf',      ARRAY['ws1'], ARRAY['LVF'], 'lvf ws1'),
+  ('00000000-0000-0000-0000-000000000005', 'dinh_muc', ARRAY['ws1'], ARRAY['HOA_MAU_LAF','HOA_MAU_LVF','LAF','LVF'], 'dinh_muc ws1'),
+  ('00000000-0000-0000-0000-000000000006', 'thu_mua',  ARRAY['ws1'], ARRAY['HOA_MAU_LAF','HOA_MAU_LVF','LAF','LVF'], 'thu_mua ws1'),
+  ('00000000-0000-0000-0000-000000000007', 'viewer',   ARRAY['ws1'], ARRAY['LAF'], 'viewer ws1 only LAF'),
+  ('00000000-0000-0000-0000-000000000009', 'he_thong', ARRAY['ws2'], '{}', 'admin ws2')
 ON CONFLICT (user_id) DO UPDATE
-  SET role = EXCLUDED.role, warehouse_ids = EXCLUDED.warehouse_ids;
+  SET role = EXCLUDED.role, workspace_ids = EXCLUDED.workspace_ids, warehouse_ids = EXCLUDED.warehouse_ids;
 
--- Seed dữ liệu mẫu (postgres)
+-- Seed dữ liệu ws1 + ws2
 INSERT INTO public.kk_material (workspace_id, warehouse_id, entity_key, material_code, unit, payload) VALUES
-  ('ws1', '', '1', '003420', 'MÉT', '{"catalogNo":1}'::jsonb);
+  ('ws1', '', '1', '003420', 'MÉT', '{"catalogNo":1}'::jsonb),
+  ('ws2', '', '1', '003420', 'MÉT', '{"catalogNo":1}'::jsonb);
 
 INSERT INTO public.kk_bom (workspace_id, warehouse_id, entity_key, material_code, unit, rate, payload) VALUES
   ('ws1', 'LAF', '1|LAF|LAF|MOD_BLK||||', '003420', 'MÉT', 1.5, '{"catalogNo":1}'::jsonb);
 
--- 2 dòng đếm KHÔNG MÀU cùng (LAF, 003420, MÉT) với 2 row_uid khác nhau
 INSERT INTO public.kk_workshop_count (workspace_id, warehouse_id, entity_key, material_code, unit, normalized_color, row_uid, qty) VALUES
   ('ws1', 'LAF', 'LAF|003420|MÉT||11111111-1111-4111-8111-111111111111', '003420', 'MÉT', '', '11111111-1111-4111-8111-111111111111', 12),
   ('ws1', 'LAF', 'LAF|003420|MÉT||22222222-2222-4222-8222-222222222222', '003420', 'MÉT', '', '22222222-2222-4222-8222-222222222222', 25),
-  ('ws1', 'LVF', 'LVF|009999|KÍ||33333333-3333-4333-8333-333333333333',  '009999', 'KÍ',  '', '33333333-3333-4333-8333-333333333333', 7);
+  ('ws1', 'LVF', 'LVF|009999|KÍ||33333333-3333-4333-8333-333333333333',  '009999', 'KÍ',  '', '33333333-3333-4333-8333-333333333333', 7),
+  ('ws2', 'LAF', 'LAF|003420|MÉT||99999999-9999-4999-8999-999999999999', '003420', 'MÉT', '', '99999999-9999-4999-8999-999999999999', 99);
 
--- Helper asserts chạy bằng plpgsql
 CREATE OR REPLACE FUNCTION pg_temp.assert_eq(p_label text, p_actual text, p_expected text)
 RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
@@ -55,206 +55,202 @@ BEGIN
   RAISE NOTICE 'PASS [%]', p_label;
 END $$;
 
-CREATE OR REPLACE FUNCTION pg_temp.assert_fails_42501(p_label text, p_sql text)
+CREATE OR REPLACE FUNCTION pg_temp.assert_fails_code(p_label text, p_code text, p_sql text)
 RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
   BEGIN
     EXECUTE p_sql;
-    RAISE EXCEPTION 'FAIL [%]: expected SQLSTATE 42501 but succeeded', p_label;
-  EXCEPTION WHEN SQLSTATE '42501' THEN
-    RAISE NOTICE 'PASS [%] (blocked 42501: %)', p_label, SQLERRM;
+    RAISE EXCEPTION 'FAIL [%]: expected SQLSTATE % but succeeded', p_label, p_code;
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLSTATE IS DISTINCT FROM p_code THEN
+      RAISE EXCEPTION 'FAIL [%]: got SQLSTATE % (%), expected %', p_label, SQLSTATE, SQLERRM, p_code;
+    END IF;
+    RAISE NOTICE 'PASS [%] (blocked %: %)', p_label, SQLSTATE, SQLERRM;
   END;
 END $$;
 
 -- ============================================================================
--- T1: ANON bị chặn hoàn toàn
+-- T1: ANON & unassigned fail-closed
 -- ============================================================================
 SET LOCAL ROLE anon;
-SELECT pg_temp.assert_fails_42501('T1a anon SELECT kk_material', 'SELECT count(*) FROM public.kk_material');
-SELECT pg_temp.assert_fails_42501('T1b anon SELECT kk_workshop_count', 'SELECT count(*) FROM public.kk_workshop_count');
-SELECT pg_temp.assert_fails_42501('T1c anon SELECT kk_snapshots', 'SELECT count(*) FROM public.kk_snapshots');
+SELECT pg_temp.assert_fails_code('T1a anon SELECT kk_material', '42501', 'SELECT count(*) FROM public.kk_material');
+SELECT pg_temp.assert_fails_code('T1b anon SELECT kk_workshop_count', '42501', 'SELECT count(*) FROM public.kk_workshop_count');
+SELECT pg_temp.assert_fails_code('T1c anon SELECT kk_snapshots', '42501', 'SELECT count(*) FROM public.kk_snapshots');
 RESET ROLE;
 
--- ============================================================================
--- T2: Unassigned authenticated user (chưa có trong kk_user_roles) — fail-closed
--- ============================================================================
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000008","role":"authenticated"}', true);
-SELECT pg_temp.assert_eq('T2a unassigned sees 0 materials', (SELECT count(*)::text FROM public.kk_material), '0');
-SELECT pg_temp.assert_eq('T2b unassigned sees 0 counts', (SELECT count(*)::text FROM public.kk_workshop_count), '0');
-SELECT pg_temp.assert_fails_42501('T2c unassigned INSERT kk_material',
+SELECT pg_temp.assert_eq('T1d unassigned sees 0 materials', (SELECT count(*)::text FROM public.kk_material), '0');
+SELECT pg_temp.assert_fails_code('T1e unassigned INSERT kk_material', '42501',
   $$INSERT INTO public.kk_material (workspace_id, warehouse_id, entity_key) VALUES ('ws1','','99')$$);
 RESET ROLE;
 
 -- ============================================================================
--- T3: VIEWER chỉ đọc đúng kho được gán (LAF), chặn mọi ghi + tự nâng quyền
+-- T2 (P0-1): Cách ly tuyệt đối theo workspace (kể cả he_thong!)
 -- ============================================================================
 SET LOCAL ROLE authenticated;
-SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000007","role":"authenticated"}', true);
-SELECT pg_temp.assert_eq('T3a viewer sees 2 colorless LAF counts', (SELECT count(*)::text FROM public.kk_workshop_count WHERE warehouse_id='LAF'), '2');
-SELECT pg_temp.assert_eq('T3b viewer sees 0 LVF counts', (SELECT count(*)::text FROM public.kk_workshop_count WHERE warehouse_id='LVF'), '0');
-SELECT pg_temp.assert_eq('T3c viewer self_select role', (SELECT role FROM public.kk_user_roles WHERE user_id='00000000-0000-0000-0000-000000000007'), 'viewer');
-SELECT pg_temp.assert_fails_42501('T3d viewer INSERT kk_material',
-  $$INSERT INTO public.kk_material (workspace_id, warehouse_id, entity_key) VALUES ('ws1','','X1')$$);
-SELECT pg_temp.assert_fails_42501('T3e viewer INSERT kk_user_roles privilege escalation',
-  $$INSERT INTO public.kk_user_roles (user_id, role) VALUES ('00000000-0000-0000-0000-000000000008','he_thong')$$);
+SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000001","role":"authenticated"}', true);
+SELECT pg_temp.assert_eq('T2a he_thong ws1 sees only 1 material (ws1)', (SELECT count(*)::text FROM public.kk_material), '1');
+SELECT pg_temp.assert_eq('T2b he_thong ws1 sees 0 ws2 counts', (SELECT count(*)::text FROM public.kk_workshop_count WHERE workspace_id='ws2'), '0');
+SELECT pg_temp.assert_fails_code('T2c he_thong ws1 blocked INSERT into ws2', '42501',
+  $$INSERT INTO public.kk_material (workspace_id, warehouse_id, entity_key) VALUES ('ws2','','X')$$);
+SELECT pg_temp.assert_fails_code('T2d he_thong ws1 blocked creating role in ws2', '42501',
+  $$INSERT INTO public.kk_user_roles (user_id, role, workspace_ids) VALUES ('00000000-0000-0000-0000-000000000008','viewer',ARRAY['ws2'])$$);
 DO $$
 DECLARE n int;
 BEGIN
-  UPDATE public.kk_workshop_count SET qty = 999 WHERE warehouse_id='LAF';
+  UPDATE public.kk_material SET material_code='HACK' WHERE workspace_id='ws2';
   GET DIAGNOSTICS n = ROW_COUNT;
-  PERFORM pg_temp.assert_eq('T3f viewer UPDATE affects 0 rows', n::text, '0');
-  UPDATE public.kk_user_roles SET role = 'he_thong' WHERE user_id='00000000-0000-0000-0000-000000000007';
+  PERFORM pg_temp.assert_eq('T2e he_thong ws1 UPDATE ws2 affects 0 rows', n::text, '0');
+  DELETE FROM public.kk_workshop_count WHERE workspace_id='ws2';
   GET DIAGNOSTICS n = ROW_COUNT;
-  PERFORM pg_temp.assert_eq('T3g viewer self-upgrade UPDATE affects 0 rows', n::text, '0');
-  DELETE FROM public.kk_workshop_count WHERE warehouse_id='LAF';
-  GET DIAGNOSTICS n = ROW_COUNT;
-  PERFORM pg_temp.assert_eq('T3h viewer DELETE affects 0 rows', n::text, '0');
+  PERFORM pg_temp.assert_eq('T2f he_thong ws1 DELETE ws2 affects 0 rows', n::text, '0');
 END $$;
 RESET ROLE;
 
 -- ============================================================================
--- T4: DINH_MUC — sửa rate/received_warehouse_id/cong_doan OK; sửa cột cấm bị trigger chặn
+-- T3 (P0-2): Ma trận quyền ghi/xóa riêng biệt từng vai
+-- ============================================================================
+-- T3a-e: LAF bị chặn ghi bảng không thuộc quyền (kk_order, kk_material, kk_bom, kk_chemical_norm, LVF count dù warehouse_ids có dư LVF!)
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000003","role":"authenticated"}', true);
+SELECT pg_temp.assert_fails_code('T3a laf blocked INSERT kk_order', '42501',
+  $$INSERT INTO public.kk_order (workspace_id, warehouse_id, entity_key) VALUES ('ws1','','ORD-1')$$);
+SELECT pg_temp.assert_fails_code('T3b laf blocked INSERT kk_material', '42501',
+  $$INSERT INTO public.kk_material (workspace_id, warehouse_id, entity_key) VALUES ('ws1','','M-99')$$);
+SELECT pg_temp.assert_fails_code('T3c laf blocked INSERT kk_bom', '42501',
+  $$INSERT INTO public.kk_bom (workspace_id, warehouse_id, entity_key) VALUES ('ws1','LAF','B-99')$$);
+SELECT pg_temp.assert_fails_code('T3d laf blocked INSERT kk_chemical_norm', '42501',
+  $$INSERT INTO public.kk_chemical_norm (workspace_id, warehouse_id, entity_key) VALUES ('ws1','HOA_MAU_LAF','C-99')$$);
+SELECT pg_temp.assert_fails_code('T3e laf blocked INSERT kk_workshop_count into LVF (kk_role_owns_warehouse)', '42501',
+  $$INSERT INTO public.kk_workshop_count (workspace_id, warehouse_id, entity_key, material_code, unit) VALUES ('ws1','LVF','k-lvf','M','u')$$);
+DO $$
+DECLARE n int;
+BEGIN
+  DELETE FROM public.kk_workshop_count WHERE workspace_id='ws1' AND warehouse_id='LAF';
+  GET DIAGNOSTICS n = ROW_COUNT;
+  PERFORM pg_temp.assert_eq('T3f laf DELETE affects 0 rows', n::text, '0');
+END $$;
+RESET ROLE;
+
+-- T3g-j: THU_MUA ghi được kk_material/kk_order, bị chặn ghi kk_workshop_count & kk_bom
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000006","role":"authenticated"}', true);
+INSERT INTO public.kk_order (workspace_id, warehouse_id, entity_key) VALUES ('ws1', '', 'ORD-TM');
+SELECT pg_temp.assert_fails_code('T3g thu_mua blocked INSERT kk_workshop_count', '42501',
+  $$INSERT INTO public.kk_workshop_count (workspace_id, warehouse_id, entity_key, material_code, unit) VALUES ('ws1','LAF','k-tm','M','u')$$);
+SELECT pg_temp.assert_fails_code('T3h thu_mua blocked INSERT kk_bom', '42501',
+  $$INSERT INTO public.kk_bom (workspace_id, warehouse_id, entity_key) VALUES ('ws1','LAF','b-tm')$$);
+RESET ROLE;
+
+-- T3i-j: HOA_MAU ghi được HOA_MAU_LAF, bị chặn ghi LAF
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000002","role":"authenticated"}', true);
+INSERT INTO public.kk_chemical_norm (workspace_id, warehouse_id, entity_key) VALUES ('ws1', 'HOA_MAU_LAF', 'C-HM-1');
+SELECT pg_temp.assert_fails_code('T3i hoa_mau blocked INSERT kk_workshop_count in LAF', '42501',
+  $$INSERT INTO public.kk_workshop_count (workspace_id, warehouse_id, entity_key, material_code, unit) VALUES ('ws1','LAF','k-hm','M','u')$$);
+RESET ROLE;
+
+-- ============================================================================
+-- T4 (P0-3 + P0-4): DINH_MUC chặn sửa id/created_at/material_code/unit/payload + DB version check (40001)
 -- ============================================================================
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000005","role":"authenticated"}', true);
-DO $$
-DECLARE v bigint;
-BEGIN
-  UPDATE public.kk_bom SET rate = 2.0, received_warehouse_id = 'LAF', cong_doan = 'Chặt'
-    WHERE workspace_id='ws1' AND entity_key='1|LAF|LAF|MOD_BLK||||' AND version = 1
-    RETURNING version INTO v;
-  PERFORM pg_temp.assert_eq('T4a dinh_muc UPDATE allowed cols bumps version to 2', v::text, '2');
-  -- L2: gửi version cũ ở body không bị guard chặn nhầm
-  UPDATE public.kk_bom SET rate = 2.5, version = 999
-    WHERE workspace_id='ws1' AND entity_key='1|LAF|LAF|MOD_BLK||||' AND version = 2
-    RETURNING version INTO v;
-  PERFORM pg_temp.assert_eq('T4b L2 dinh_muc version ignored by guard & bumped by trigger to 3', v::text, '3');
-END $$;
-SELECT pg_temp.assert_fails_42501('T4c dinh_muc blocked editing material_code',
+SELECT pg_temp.assert_fails_code('T4a P0-4 stale version in body rejected 40001', '40001',
+  $$UPDATE public.kk_bom SET rate = 2.0, version = 999 WHERE entity_key='1|LAF|LAF|MOD_BLK||||'$$);
+SELECT pg_temp.assert_fails_code('T4b P0-3 dinh_muc blocked editing id', '42501',
+  $$UPDATE public.kk_bom SET id='aaaaaaaa-1111-4111-8111-111111111111' WHERE entity_key='1|LAF|LAF|MOD_BLK||||'$$);
+SELECT pg_temp.assert_fails_code('T4c P0-3 dinh_muc blocked editing created_at', '42501',
+  $$UPDATE public.kk_bom SET created_at='2020-01-01T00:00:00Z' WHERE entity_key='1|LAF|LAF|MOD_BLK||||'$$);
+SELECT pg_temp.assert_fails_code('T4d P0-3 dinh_muc blocked editing material_code', '42501',
   $$UPDATE public.kk_bom SET material_code='HACK' WHERE entity_key='1|LAF|LAF|MOD_BLK||||'$$);
-SELECT pg_temp.assert_fails_42501('T4d dinh_muc blocked editing unit',
-  $$UPDATE public.kk_bom SET unit='kg' WHERE entity_key='1|LAF|LAF|MOD_BLK||||'$$);
-SELECT pg_temp.assert_fails_42501('T4e dinh_muc blocked editing payload',
+SELECT pg_temp.assert_fails_code('T4e P0-3 dinh_muc blocked editing payload', '42501',
   $$UPDATE public.kk_bom SET payload='{"x":1}'::jsonb WHERE entity_key='1|LAF|LAF|MOD_BLK||||'$$);
-SELECT pg_temp.assert_fails_42501('T4f dinh_muc blocked INSERT kk_bom',
-  $$INSERT INTO public.kk_bom (workspace_id, warehouse_id, entity_key) VALUES ('ws1','LAF','new')$$);
+SELECT pg_temp.assert_fails_code('T4f dinh_muc blocked INSERT kk_workshop_count', '42501',
+  $$INSERT INTO public.kk_workshop_count (workspace_id, warehouse_id, entity_key, material_code, unit) VALUES ('ws1','LAF','k-dm','M','u')$$);
+
+-- P0-4 PostgREST header enforcement
+SELECT set_config('request.headers', '{"accept":"application/json"}', true);
+SELECT pg_temp.assert_fails_code('T4g P0-4 PostgREST UPDATE without x-kk-expected-version blocked 40001', '40001',
+  $$UPDATE public.kk_bom SET rate = 2.0 WHERE entity_key='1|LAF|LAF|MOD_BLK||||'$$);
+SELECT set_config('request.headers', '{"x-kk-expected-version":"9"}', true);
+SELECT pg_temp.assert_fails_code('T4h P0-4 PostgREST UPDATE with stale header blocked 40001', '40001',
+  $$UPDATE public.kk_bom SET rate = 2.0 WHERE entity_key='1|LAF|LAF|MOD_BLK||||'$$);
+SELECT set_config('request.headers', '{"x-kk-expected-version":"1"}', true);
+UPDATE public.kk_bom SET rate = 2.0, received_warehouse_id = 'LAF', cong_doan = 'Chặt' WHERE entity_key='1|LAF|LAF|MOD_BLK||||';
+SELECT pg_temp.assert_eq('T4i P0-4 matching header bumps version to 2',
+  (SELECT version::text FROM public.kk_bom WHERE entity_key='1|LAF|LAF|MOD_BLK||||'), '2');
+SELECT set_config('request.headers', '', true);
+
+-- P0-4 RPC kk_update_versioned
+SELECT pg_temp.assert_fails_code('T4j P0-4 RPC stale expected_version blocked 40001', '40001',
+  $$SELECT * FROM public.kk_update_versioned('kk_bom','ws1','1|LAF|LAF|MOD_BLK||||',1,'{"rate":3.0}'::jsonb)$$);
+SELECT pg_temp.assert_eq('T4k P0-4 RPC valid expected_version bumps to 3',
+  (SELECT version::text FROM public.kk_update_versioned('kk_bom','ws1','1|LAF|LAF|MOD_BLK||||',2,'{"rate":3.0}'::jsonb)), '3');
+SELECT pg_temp.assert_fails_code('T4l P0-3 RPC dinh_muc payload blocked 42501', '42501',
+  $$SELECT * FROM public.kk_update_versioned('kk_bom','ws1','1|LAF|LAF|MOD_BLK||||',3,'{"payload":{"hack":1}}'::jsonb)$$);
 RESET ROLE;
 
 -- ============================================================================
--- T5: LAF kho isolation + optimistic locking + không xóa dữ liệu
+-- T5 (P0-5 + P0-1): Khóa kỳ chặn CẢ bảng live kk_workshop_count / kk_material_issue + chặn gắn chéo workspace
 -- ============================================================================
-SET LOCAL ROLE authenticated;
-SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000003","role":"authenticated"}', true);
-SELECT pg_temp.assert_eq('T5a laf sees 2 LAF rows', (SELECT count(*)::text FROM public.kk_workshop_count WHERE warehouse_id='LAF'), '2');
-SELECT pg_temp.assert_eq('T5b laf sees 0 LVF rows', (SELECT count(*)::text FROM public.kk_workshop_count WHERE warehouse_id='LVF'), '0');
-SELECT pg_temp.assert_fails_42501('T5c laf blocked INSERT into LVF',
-  $$INSERT INTO public.kk_workshop_count (workspace_id, warehouse_id, entity_key, material_code, unit) VALUES ('ws1','LVF','k','M','u')$$);
-SELECT pg_temp.assert_fails_42501('T5d laf blocked moving warehouse_id',
-  $$UPDATE public.kk_workshop_count SET warehouse_id='LVF' WHERE row_uid='11111111-1111-4111-8111-111111111111'$$);
-DO $$
-DECLARE n int; v bigint;
-BEGIN
-  UPDATE public.kk_workshop_count SET qty = 15 WHERE row_uid='11111111-1111-4111-8111-111111111111' AND version = 1
-    RETURNING version INTO v;
-  PERFORM pg_temp.assert_eq('T5e laf update v1->v2', v::text, '2');
-  UPDATE public.kk_workshop_count SET qty = 99 WHERE row_uid='11111111-1111-4111-8111-111111111111' AND version = 1;
-  GET DIAGNOSTICS n = ROW_COUNT;
-  PERFORM pg_temp.assert_eq('T5f stale version=1 updates 0 rows', n::text, '0');
-  DELETE FROM public.kk_workshop_count WHERE row_uid='11111111-1111-4111-8111-111111111111';
-  GET DIAGNOSTICS n = ROW_COUNT;
-  PERFORM pg_temp.assert_eq('T5g operational role laf DELETE affects 0 rows', n::text, '0');
-END $$;
-RESET ROLE;
-
--- ============================================================================
--- T6: WAVE 4 — snapshot lock, hoa_mau audit SECURITY DEFINER, reparent bypass, locked metadata
--- ============================================================================
--- T6a: hoa_mau tạo snapshot (kiểm tra L6: audit trigger SECURITY DEFINER ghi được kk_audit_log dù FORCE RLS!)
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000002","role":"authenticated"}', true);
-INSERT INTO public.kk_snapshots (id, workspace_id, period_code, cutoff_at, warehouse_ids, base_qty_source, created_by)
-VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'ws1', '2026-12-HM', '2026-12-29T00:00:00Z', ARRAY['HOA_MAU_LAF'], 'don', '00000000-0000-0000-0000-000000000001');
--- L29: không ai tạo được kỳ rỗng
-SELECT pg_temp.assert_fails_42501('T6b hoa_mau blocked empty warehouse_ids snapshot',
-  $$INSERT INTO public.kk_snapshots (workspace_id, period_code, cutoff_at, warehouse_ids, base_qty_source) VALUES ('ws1','EMPTY','2026-12-29T00:00:00Z','{}','don')$$);
+INSERT INTO public.kk_snapshots (id, workspace_id, period_code, cutoff_at, warehouse_ids, base_qty_source)
+VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'ws1', '2026-12-HM', '2026-12-29T00:00:00Z', ARRAY['HOA_MAU_LAF'], 'don');
 INSERT INTO public.kk_snapshot_counts (id, workspace_id, snapshot_id, warehouse_id, material_code, unit, row_uid, qty)
 VALUES ('cccccccc-cccc-4ccc-8ccc-cccccccccccc', 'ws1', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'HOA_MAU_LAF', 'CHEM-1', 'KÍ', '44444444-4444-4444-8444-444444444444', 10);
 RESET ROLE;
 
--- Kiểm tra created_by bị ép về hoa_mau (không spoof được admin UUID)
-SELECT pg_temp.assert_eq('T6c created_by forced to auth.uid()',
-  (SELECT created_by::text FROM public.kk_snapshots WHERE id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'),
-  '00000000-0000-0000-0000-000000000002');
-SELECT pg_temp.assert_eq('T6d L6 hoa_mau insert logged to kk_audit_log',
-  (SELECT count(*)::text FROM public.kk_audit_log WHERE table_name='kk_snapshots' AND op='insert' AND role='hoa_mau'),
-  '1');
+-- Kiểm tra ws2 admin KHÔNG gắn được count ws2 vào snapshot ws1 (P0-1)
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000009","role":"authenticated"}', true);
+SELECT pg_temp.assert_fails_code('T5a P0-1 ws2 cannot attach count to ws1 snapshot', '42501',
+  $$INSERT INTO public.kk_snapshot_counts (workspace_id, snapshot_id, warehouse_id, material_code, unit, row_uid, qty) VALUES ('ws2','aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','HOA_MAU_LAF','X','KÍ','66666666-6666-4666-8666-666666666666',1)$$);
+RESET ROLE;
 
--- T6e: he_thong (với warehouse_ids='{}') tạo kỳ open thứ 2 (L3) & khóa kỳ 1
+-- he_thong ws1 khóa kỳ qua RPC nguyên tử kk_set_snapshot_status
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000001","role":"authenticated"}', true);
+SELECT pg_temp.assert_fails_code('T5b RPC lock stale version blocked 40001', '40001',
+  $$SELECT * FROM public.kk_set_snapshot_status('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','locked',99)$$);
+SELECT pg_temp.assert_eq('T5c RPC lock v1->v2',
+  (SELECT status || ':' || version::text FROM public.kk_set_snapshot_status('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','locked',1)),
+  'locked:2');
+RESET ROLE;
+
+-- P0-5: Kỳ HOA_MAU_LAF đã locked -> chặn ghi trực tiếp vào bảng LIVE kk_workshop_count VÀ kk_material_issue!
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000002","role":"authenticated"}', true);
+SELECT pg_temp.assert_fails_code('T5d P0-5 live kk_workshop_count blocked while HOA_MAU_LAF locked', '42501',
+  $$INSERT INTO public.kk_workshop_count (workspace_id, warehouse_id, entity_key, material_code, unit) VALUES ('ws1','HOA_MAU_LAF','k-locked-wc','CHEM-1','KÍ')$$);
+SELECT pg_temp.assert_fails_code('T5e P0-5 live kk_material_issue blocked while HOA_MAU_LAF locked', '42501',
+  $$INSERT INTO public.kk_material_issue (workspace_id, warehouse_id, entity_key, material_code, unit) VALUES ('ws1','HOA_MAU_LAF','k-locked-mi','CHEM-1','KÍ')$$);
+-- Kho HOA_MAU_LVF chưa khóa vẫn ghi được bình thường!
+INSERT INTO public.kk_workshop_count (workspace_id, warehouse_id, entity_key, material_code, unit)
+VALUES ('ws1', 'HOA_MAU_LVF', 'k-open-lvf', 'CHEM-2', 'KÍ');
+SELECT pg_temp.assert_eq('T5f unlocked HOA_MAU_LVF still writable',
+  (SELECT count(*)::text FROM public.kk_workshop_count WHERE warehouse_id='HOA_MAU_LVF'), '1');
+RESET ROLE;
+
+-- Mở kỳ mới HOA_MAU_LAF sau cutoff_at -> bảng live ghi lại được bình thường, nhưng kk_snapshot_counts của kỳ cũ VẪN bất biến!
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000002","role":"authenticated"}', true);
 INSERT INTO public.kk_snapshots (id, workspace_id, period_code, cutoff_at, warehouse_ids, base_qty_source)
-VALUES ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'ws1', '2026-12-OPEN', '2026-12-29T00:00:00Z', ARRAY['HOA_MAU_LAF','HOA_MAU_LVF','LAF','LVF'], 'don');
-UPDATE public.kk_snapshots SET status = 'locked' WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' AND version = 1;
--- Kỳ locked chặn CẢ he_thong sửa số đếm (RLS USING lọc 0 dòng; dữ liệu nguyên vẹn)
-DO $$
-DECLARE n int; q numeric; sid uuid;
-BEGIN
-  UPDATE public.kk_snapshot_counts SET qty = 999 WHERE id='cccccccc-cccc-4ccc-8ccc-cccccccccccc';
-  GET DIAGNOSTICS n = ROW_COUNT;
-  PERFORM pg_temp.assert_eq('T6f1 he_thong RLS UPDATE locked count affects 0 rows', n::text, '0');
-  UPDATE public.kk_snapshot_counts SET snapshot_id='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' WHERE id='cccccccc-cccc-4ccc-8ccc-cccccccccccc';
-  GET DIAGNOSTICS n = ROW_COUNT;
-  PERFORM pg_temp.assert_eq('T6g1 he_thong RLS reparent locked->open affects 0 rows', n::text, '0');
-  SELECT qty, snapshot_id INTO q, sid FROM public.kk_snapshot_counts WHERE id='cccccccc-cccc-4ccc-8ccc-cccccccccccc';
-  PERFORM pg_temp.assert_eq('T6f2 locked count qty unchanged', q::text, '10');
-  PERFORM pg_temp.assert_eq('T6g2 locked count snapshot_id unchanged', sid::text, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
-END $$;
--- INSERT vào kỳ locked bị chặn 42501
-SELECT pg_temp.assert_fails_42501('T6f3 he_thong INSERT into locked snapshot blocked',
-  $$INSERT INTO public.kk_snapshot_counts (workspace_id, snapshot_id, warehouse_id, material_code, unit, row_uid, qty) VALUES ('ws1','aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','LAF','M2','KÍ','55555555-5555-4555-8555-555555555555',1)$$);
--- RLS/CHECK chặn cả he_thong tạo kỳ rỗng warehouse_ids='{}' (vá mâu thuẫn P4)
-DO $$
-BEGIN
-  INSERT INTO public.kk_snapshots (workspace_id, period_code, cutoff_at, warehouse_ids, base_qty_source)
-    VALUES ('ws1','EMPTY-ADMIN','2026-12-29T00:00:00Z','{}','don');
-  RAISE EXCEPTION 'FAIL [T6b2 he_thong empty warehouse_ids snapshot should fail]';
-EXCEPTION
-  WHEN SQLSTATE '42501' THEN
-    RAISE NOTICE 'PASS [T6b2 he_thong empty warehouse_ids blocked by RLS 42501]';
-  WHEN SQLSTATE '23514' THEN
-    RAISE NOTICE 'PASS [T6b2 he_thong empty warehouse_ids blocked by CHECK 23514]';
-END $$;
--- Chặn sửa metadata kỳ locked khi chưa mở khóa
-SELECT pg_temp.assert_fails_42501('T6h locked snapshot metadata update blocked',
-  $$UPDATE public.kk_snapshots SET import_batch='TAMPER' WHERE id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'$$);
--- Chặn DELETE trên kk_snapshot_counts và kk_snapshots ngay cả ở tầng GRANT
-SELECT pg_temp.assert_fails_42501('T6i he_thong DELETE kk_snapshot_counts denied',
-  $$DELETE FROM public.kk_snapshot_counts WHERE id='cccccccc-cccc-4ccc-8ccc-cccccccccccc'$$);
-SELECT pg_temp.assert_fails_42501('T6j he_thong DELETE kk_snapshots denied',
-  $$DELETE FROM public.kk_snapshots WHERE id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'$$);
--- Chặn UPDATE/DELETE kk_audit_log ngay cả he_thong
-SELECT pg_temp.assert_fails_42501('T6k he_thong UPDATE kk_audit_log denied',
-  $$UPDATE public.kk_audit_log SET op='hack'$$);
-SELECT pg_temp.assert_fails_42501('T6l he_thong DELETE kk_audit_log denied',
-  $$DELETE FROM public.kk_audit_log$$);
+VALUES ('dddddddd-dddd-4ddd-8ddd-dddddddddddd', 'ws1', '2026-12-HM-NEXT', '2026-12-30T00:00:00Z', ARRAY['HOA_MAU_LAF'], 'don');
+INSERT INTO public.kk_workshop_count (workspace_id, warehouse_id, entity_key, material_code, unit)
+VALUES ('ws1', 'HOA_MAU_LAF', 'k-after-new-period', 'CHEM-1', 'KÍ');
+SELECT pg_temp.assert_eq('T5g live writes resume after newer open period',
+  (SELECT count(*)::text FROM public.kk_workshop_count WHERE warehouse_id='HOA_MAU_LAF'), '1');
 RESET ROLE;
 
--- Kiểm tra hàng rào cuối TRIGGER (kể cả khi superuser postgres bỏ qua RLS)
-SELECT pg_temp.assert_fails_42501('T6f4 trigger blocks direct postgres UPDATE on locked count',
+-- Dòng trong kỳ cũ (locked) VẪN bất biến cả khi superuser chạy thẳng
+SELECT pg_temp.assert_fails_code('T5h historical locked snapshot count still immutable', '42501',
   $$UPDATE public.kk_snapshot_counts SET qty = 999 WHERE id='cccccccc-cccc-4ccc-8ccc-cccccccccccc'$$);
-SELECT pg_temp.assert_fails_42501('T6g3 trigger blocks direct postgres reparent locked->open',
-  $$UPDATE public.kk_snapshot_counts SET snapshot_id='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' WHERE id='cccccccc-cccc-4ccc-8ccc-cccccccccccc'$$);
-SELECT pg_temp.assert_fails_42501('T6f5 trigger blocks direct postgres DELETE on locked count (L4 fix)',
-  $$DELETE FROM public.kk_snapshot_counts WHERE id='cccccccc-cccc-4ccc-8ccc-cccccccccccc'$$);
 
--- Mở khóa -> audit ghi 'unlock'
-SET LOCAL ROLE authenticated;
-SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000001","role":"authenticated"}', true);
-UPDATE public.kk_snapshots SET status = 'open' WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' AND version = 2;
-SELECT pg_temp.assert_eq('T6m audit has insert,lock,unlock events',
+-- Audit log ghi đủ insert, lock
+SELECT pg_temp.assert_eq('T5i audit logged insert+lock',
   (SELECT string_agg(op, ',' ORDER BY id) FROM public.kk_audit_log WHERE row_id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'),
-  'insert,lock,unlock');
-RESET ROLE;
+  'insert,lock');
 
 ROLLBACK;

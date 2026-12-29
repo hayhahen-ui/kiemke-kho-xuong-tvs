@@ -1,65 +1,63 @@
 -- ============================================================================
 -- supabase/supabase-kk-setup.sql
--- Wave 3 (Bản đối ứng Antigravity): Schema kk_* (14 bảng) + RLS FORCE
---   + 7 vai trò + triggers + optimistic locking + row_uid + kiểm tra & test
+-- Wave 3 (Bản đối ứng Antigravity — vá đầy đủ P0-1..P0-9 sau review GPT)
+--   14 bảng kk_* + RLS FORCE theo CẢ workspace_ids VÀ warehouse_ids
+--   + Ma trận quyền ghi/xóa RIÊNG BIỆT theo từng vai trong 7 vai trò
+--   + DB-level optimistic locking (SQLSTATE 40001 + RPC kk_update_versioned)
+--   + row_uid ổn định cho dòng đếm không màu & thực xuất
 --
 -- Idempotent: chạy lại nhiều lần không vỡ dữ liệu hay cấu trúc.
 -- CHỈ chạy trên Supabase project đích sau khi người phụ trách duyệt.
--- KHÔNG chạy supabase/schema.sql cũ (bảng chung workspace_records).
--- KHÔNG đụng bất kỳ bảng nào khác (QuetDoc / Owly / flow) trong project chung.
+-- KHÔNG chạy supabase/schema.sql cũ. KHÔNG đụng bảng QuetDoc / Owly / flow.
 --
--- Các kho thật trong repo (src/lib/model.js):
---   HOA_MAU_LAF, HOA_MAU_LVF, LAF, LVF  (và plant: HOA_MAU, LAF, LVF)
+-- Kho thật trong repo (src/lib/model.js):
+--   HOA_MAU_LAF, HOA_MAU_LVF, LAF, LVF  (plant: HOA_MAU, LAF, LVF)
 --
--- Đã tích hợp sửa lỗi từ River F1–F4 + lỗi biên đối chiếu repo thật:
---   - L2: kk_bom_guard_dinh_muc không so NEW.version (do kk_bump_version quản)
---   - Entity key: mọi bảng nghiệp vụ dùng entity_key khớp keyFor() của repo
---     (tránh đụng unique key trên kk_bom, kk_chemical_norm, kk_material_issue,
---     kk_production_order, kk_norm, kk_import_meta...)
---   - Dòng đếm không màu (kk_workshop_count) và thực xuất (kk_material_issue):
---     row_uid UUID ổn định + UNIQUE(workspace_id, entity_key) + unique row_uid
---   - Nguyên tắc ít quyền nhất: REVOKE ALL FROM PUBLIC, anon; không cấp
---     UPDATE/DELETE trên kk_audit_log; không cấp DELETE cho vai vận hành
---   - Helper kk_my_role() / kk_my_warehouses() / kk_can_access_warehouse()
---     SECURITY DEFINER SET search_path = public, STABLE, fail-closed khi NULL
---   - he_thong có toàn quyền xuyên kho kể cả khi warehouse_ids = '{}'
---   - Trigger function KHÔNG grant EXECUTE cho authenticated/anon/PUBLIC
+-- Bản vá P0 so với 0b754ef:
+--   - P0-1: kk_user_roles thêm workspace_ids text[] NOT NULL DEFAULT '{}';
+--     MỌI policy trên 14 bảng kiểm tra workspace_id = ANY(kk_my_workspaces())
+--     (kể cả he_thong — fail-closed, không lộ chéo workspace).
+--   - P0-2: Tách bạch ma trận quyền ghi giữa hoa_mau/laf/lvf/thu_mua/dinh_muc
+--     trên 11 bảng nghiệp vụ (không còn 4 vai cùng ghi 11 bảng). Không vai vận
+--     hành nào có quyền DELETE. Chỉ role sở hữu kho mới ghi được kho đó
+--     (hoa_mau -> HOA_MAU*, laf -> LAF, lvf -> LVF).
+--   - P0-3: kk_bom_guard_dinh_muc chặn sửa id, created_at, workspace_id,
+--     warehouse_id, entity_key, material_code, unit, payload.
+--   - P0-4: kk_bump_version kiểm tra version Ở TẦNG DB:
+--       (a) NEW.version <> OLD.version -> SQLSTATE 40001 (kk_version_conflict)
+--       (b) Khi gọi qua PostgREST (request.headers có giá trị) mà không qua
+--           RPC kk_update_versioned -> bắt buộc header x-kk-expected-version
+--           khớp OLD.version, thiếu/sai -> SQLSTATE 40001.
+--       (c) Cung cấp RPC SECURITY INVOKER kk_update_versioned (tôn trọng 100% RLS).
 -- ============================================================================
 
 BEGIN;
 
--- ----------------------------------------------------------------------------
--- 0. Extensions
--- ----------------------------------------------------------------------------
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 -- ----------------------------------------------------------------------------
--- 1. Bảng vai trò người dùng (không lưu role trong JWT để thu hồi tức thời)
+-- 1. Bảng vai trò người dùng (không lưu role/workspace trong JWT để thu hồi tức thời)
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.kk_user_roles (
   user_id       uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
   role          text NOT NULL CHECK (role IN ('he_thong','hoa_mau','laf','lvf','dinh_muc','thu_mua','viewer')),
+  workspace_ids text[] NOT NULL DEFAULT '{}',
   warehouse_ids text[] NOT NULL DEFAULT '{}',
   note          text,
   created_at    timestamptz NOT NULL DEFAULT now(),
   updated_at    timestamptz NOT NULL DEFAULT now()
 );
 
+-- Nâng cấp idempotent nếu bảng đã được tạo từ bản 0b754ef trước đó
+ALTER TABLE public.kk_user_roles
+  ADD COLUMN IF NOT EXISTS workspace_ids text[] NOT NULL DEFAULT '{}';
+
 -- ----------------------------------------------------------------------------
--- 2. 11 bảng nghiệp vụ kk_* (khớp TYPES trong src/lib/cloud.js)
---    + kk_user_roles + kk_migration_log + kk_audit_log = 14 bảng Wave 3.
---    Lưu ý:
---      - entity_key: khóa chuẩn theo keyFor() của repo (với workshop_count và
---        material_issue đã nối thêm |<row_uid>).
---      - Bảng bắt buộc theo kho (kk_workshop_count, kk_material_issue,
---        kk_chemical_norm): CHECK (btrim(warehouse_id) <> '') để không lách RLS.
---      - Bảng danh mục/chung đa nhà máy (kk_material, kk_bom, kk_order,
---        kk_inventory, kk_norm, kk_production_order, kk_product_mapping,
---        kk_import_meta): warehouse_id DEFAULT '' (giữ rỗng khi nguồn gốc chung).
+-- 2. 11 bảng nghiệp vụ kk_* (+ kk_user_roles + kk_migration_log + kk_audit_log = 14)
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.kk_material (
   id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  workspace_id  text NOT NULL,
+  workspace_id  text NOT NULL CHECK (btrim(workspace_id) <> ''),
   warehouse_id  text NOT NULL DEFAULT '',
   entity_key    text NOT NULL,
   material_code text,
@@ -73,7 +71,7 @@ CREATE TABLE IF NOT EXISTS public.kk_material (
 
 CREATE TABLE IF NOT EXISTS public.kk_bom (
   id                     uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  workspace_id           text NOT NULL,
+  workspace_id           text NOT NULL CHECK (btrim(workspace_id) <> ''),
   warehouse_id           text NOT NULL DEFAULT '',
   entity_key             text NOT NULL,
   material_code          text,
@@ -90,7 +88,7 @@ CREATE TABLE IF NOT EXISTS public.kk_bom (
 
 CREATE TABLE IF NOT EXISTS public.kk_order (
   id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  workspace_id  text NOT NULL,
+  workspace_id  text NOT NULL CHECK (btrim(workspace_id) <> ''),
   warehouse_id  text NOT NULL DEFAULT '',
   entity_key    text NOT NULL,
   order_code    text,
@@ -103,7 +101,7 @@ CREATE TABLE IF NOT EXISTS public.kk_order (
 
 CREATE TABLE IF NOT EXISTS public.kk_inventory (
   id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  workspace_id  text NOT NULL,
+  workspace_id  text NOT NULL CHECK (btrim(workspace_id) <> ''),
   warehouse_id  text NOT NULL DEFAULT '',
   entity_key    text NOT NULL,
   material_code text,
@@ -118,7 +116,7 @@ CREATE TABLE IF NOT EXISTS public.kk_inventory (
 
 CREATE TABLE IF NOT EXISTS public.kk_norm (
   id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  workspace_id  text NOT NULL,
+  workspace_id  text NOT NULL CHECK (btrim(workspace_id) <> ''),
   warehouse_id  text NOT NULL DEFAULT '',
   entity_key    text NOT NULL,
   material_code text,
@@ -132,7 +130,7 @@ CREATE TABLE IF NOT EXISTS public.kk_norm (
 
 CREATE TABLE IF NOT EXISTS public.kk_production_order (
   id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  workspace_id  text NOT NULL,
+  workspace_id  text NOT NULL CHECK (btrim(workspace_id) <> ''),
   warehouse_id  text NOT NULL DEFAULT '',
   entity_key    text NOT NULL,
   po_code       text,
@@ -145,7 +143,7 @@ CREATE TABLE IF NOT EXISTS public.kk_production_order (
 
 CREATE TABLE IF NOT EXISTS public.kk_product_mapping (
   id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  workspace_id  text NOT NULL,
+  workspace_id  text NOT NULL CHECK (btrim(workspace_id) <> ''),
   warehouse_id  text NOT NULL DEFAULT '',
   entity_key    text NOT NULL,
   product_code  text,
@@ -158,7 +156,7 @@ CREATE TABLE IF NOT EXISTS public.kk_product_mapping (
 
 CREATE TABLE IF NOT EXISTS public.kk_chemical_norm (
   id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  workspace_id  text NOT NULL,
+  workspace_id  text NOT NULL CHECK (btrim(workspace_id) <> ''),
   warehouse_id  text NOT NULL CHECK (btrim(warehouse_id) <> ''),
   entity_key    text NOT NULL,
   chemical_code text,
@@ -172,7 +170,7 @@ CREATE TABLE IF NOT EXISTS public.kk_chemical_norm (
 
 CREATE TABLE IF NOT EXISTS public.kk_import_meta (
   id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  workspace_id  text NOT NULL,
+  workspace_id  text NOT NULL CHECK (btrim(workspace_id) <> ''),
   warehouse_id  text NOT NULL DEFAULT '',
   entity_key    text NOT NULL,
   meta_key      text,
@@ -183,10 +181,9 @@ CREATE TABLE IF NOT EXISTS public.kk_import_meta (
   UNIQUE (workspace_id, entity_key)
 );
 
--- workshop_count: khóa 5 cột + row_uid ổn định cho dòng không màu
 CREATE TABLE IF NOT EXISTS public.kk_workshop_count (
   id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  workspace_id     text NOT NULL,
+  workspace_id     text NOT NULL CHECK (btrim(workspace_id) <> ''),
   warehouse_id     text NOT NULL CHECK (btrim(warehouse_id) <> ''),
   entity_key       text NOT NULL,
   material_code    text NOT NULL,
@@ -204,10 +201,9 @@ CREATE TABLE IF NOT EXISTS public.kk_workshop_count (
 CREATE UNIQUE INDEX IF NOT EXISTS kk_workshop_count_rowuid_uidx
   ON public.kk_workshop_count (row_uid);
 
--- material_issue: giữ định dạng khóa cũ + row_uid (không bắt buộc issue_code vì dữ liệu thật có dòng trống PO)
 CREATE TABLE IF NOT EXISTS public.kk_material_issue (
   id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  workspace_id     text NOT NULL,
+  workspace_id     text NOT NULL CHECK (btrim(workspace_id) <> ''),
   warehouse_id     text NOT NULL CHECK (btrim(warehouse_id) <> ''),
   entity_key       text NOT NULL,
   po               text NOT NULL DEFAULT '',
@@ -227,7 +223,6 @@ CREATE TABLE IF NOT EXISTS public.kk_material_issue (
 CREATE UNIQUE INDEX IF NOT EXISTS kk_material_issue_rowuid_uidx
   ON public.kk_material_issue (row_uid);
 
--- Indexes phục vụ phân trang/lọc theo workspace + warehouse
 DO $$
 DECLARE t text;
 BEGIN
@@ -240,10 +235,9 @@ BEGIN
   END LOOP;
 END $$;
 
--- Migration log (đường dự phòng workspace_records -> kk_*)
 CREATE TABLE IF NOT EXISTS public.kk_migration_log (
   entity_type   text NOT NULL,
-  workspace_id  text NOT NULL,
+  workspace_id  text NOT NULL CHECK (btrim(workspace_id) <> ''),
   source_count  bigint NOT NULL,
   target_count  bigint NOT NULL,
   done          boolean NOT NULL DEFAULT false,
@@ -251,10 +245,9 @@ CREATE TABLE IF NOT EXISTS public.kk_migration_log (
   PRIMARY KEY (entity_type, workspace_id)
 );
 
--- Audit log (append-only)
 CREATE TABLE IF NOT EXISTS public.kk_audit_log (
   id            bigserial PRIMARY KEY,
-  workspace_id  text NOT NULL,
+  workspace_id  text NOT NULL CHECK (btrim(workspace_id) <> ''),
   warehouse_id  text,
   actor         uuid,
   role          text,
@@ -268,8 +261,9 @@ CREATE TABLE IF NOT EXISTS public.kk_audit_log (
 CREATE INDEX IF NOT EXISTS kk_audit_log_ws_at_idx ON public.kk_audit_log (workspace_id, at DESC);
 
 -- ----------------------------------------------------------------------------
--- 3. Helper functions (STABLE, chỉ đọc, SECURITY DEFINER SET search_path = public)
---    Lưu ý vận hành (L1): không đổi sang SECURITY INVOKER vì kk_user_roles bị RLS chặn.
+-- 3. Helper functions (STABLE, SECURITY DEFINER SET search_path = public)
+--    P0-1: Mọi kiểm tra scope đều bắt buộc workspace_id ∈ kk_my_workspaces()
+--          (kể cả he_thong — fail-closed khi workspace_ids rỗng).
 -- ----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.kk_my_role()
 RETURNS text
@@ -279,6 +273,16 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
   SELECT role FROM public.kk_user_roles WHERE user_id = auth.uid();
+$$;
+
+CREATE OR REPLACE FUNCTION public.kk_my_workspaces()
+RETURNS text[]
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT COALESCE(workspace_ids, '{}') FROM public.kk_user_roles WHERE user_id = auth.uid();
 $$;
 
 CREATE OR REPLACE FUNCTION public.kk_my_warehouses()
@@ -291,8 +295,43 @@ AS $$
   SELECT COALESCE(warehouse_ids, '{}') FROM public.kk_user_roles WHERE user_id = auth.uid();
 $$;
 
--- Kiểm tra quyền truy cập theo kho thật (hỗ trợ cả plant HOA_MAU/LAF/LVF và dòng chung '')
-CREATE OR REPLACE FUNCTION public.kk_can_access_warehouse(p_warehouse_id text, p_allow_shared boolean DEFAULT false)
+CREATE OR REPLACE FUNCTION public.kk_is_workspace_member(p_workspace_id text)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT public.kk_my_role() IS NOT NULL
+     AND COALESCE(btrim(p_workspace_id), '') <> ''
+     AND p_workspace_id = ANY(public.kk_my_workspaces());
+$$;
+
+-- P0-2: Chốt phạm vi kho cứng theo tên vai trò (ngăn ghi nhầm ngay cả khi admin gán dư warehouse_ids)
+CREATE OR REPLACE FUNCTION public.kk_role_owns_warehouse(p_warehouse_id text)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT CASE public.kk_my_role()
+    WHEN 'he_thong' THEN true
+    WHEN 'hoa_mau'  THEN p_warehouse_id IN ('HOA_MAU', 'HOA_MAU_LAF', 'HOA_MAU_LVF')
+    WHEN 'laf'      THEN p_warehouse_id = 'LAF'
+    WHEN 'lvf'      THEN p_warehouse_id = 'LVF'
+    WHEN 'dinh_muc' THEN p_warehouse_id = ANY(public.kk_my_warehouses())
+    WHEN 'thu_mua'  THEN p_warehouse_id = ANY(public.kk_my_warehouses())
+    ELSE false
+  END;
+$$;
+
+-- P0-1: Scope chuẩn = workspace membership + warehouse ownership
+CREATE OR REPLACE FUNCTION public.kk_can_access_scope(
+  p_workspace_id text,
+  p_warehouse_id text,
+  p_allow_shared boolean DEFAULT false
+)
 RETURNS boolean
 LANGUAGE sql
 STABLE
@@ -300,7 +339,7 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
   SELECT CASE
-    WHEN public.kk_my_role() IS NULL THEN false
+    WHEN NOT public.kk_is_workspace_member(p_workspace_id) THEN false
     WHEN public.kk_my_role() = 'he_thong' THEN true
     WHEN p_allow_shared AND (p_warehouse_id IS NULL OR btrim(p_warehouse_id) = '' OR upper(btrim(p_warehouse_id)) = 'ALL') THEN true
     WHEN p_warehouse_id = 'HOA_MAU' THEN
@@ -312,21 +351,93 @@ AS $$
   END;
 $$;
 
+-- Giữ hàm cũ nhưng fail-closed nếu thiếu workspace (chỉ dùng nội bộ/tương thích)
+CREATE OR REPLACE FUNCTION public.kk_can_access_warehouse(p_warehouse_id text, p_allow_shared boolean DEFAULT false)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT false;
+$$;
+
 REVOKE ALL ON FUNCTION public.kk_my_role() FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.kk_my_workspaces() FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.kk_my_warehouses() FROM PUBLIC, anon;
-REVOKE ALL ON FUNCTION public.kk_can_access_warehouse(text, boolean) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.kk_is_workspace_member(text) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.kk_role_owns_warehouse(text) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.kk_can_access_scope(text, text, boolean) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.kk_can_access_warehouse(text, boolean) FROM PUBLIC, anon, authenticated;
+
 GRANT EXECUTE ON FUNCTION public.kk_my_role() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.kk_my_workspaces() TO authenticated;
 GRANT EXECUTE ON FUNCTION public.kk_my_warehouses() TO authenticated;
-GRANT EXECUTE ON FUNCTION public.kk_can_access_warehouse(text, boolean) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.kk_is_workspace_member(text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.kk_role_owns_warehouse(text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.kk_can_access_scope(text, text, boolean) TO authenticated;
 
 -- ----------------------------------------------------------------------------
--- 4. Triggers: bump_version, guard_warehouse_move, bom_guard_dinh_muc
+-- 4. Triggers: P0-4 optimistic locking ở tầng DB + immutability + P0-3 BOM guard
 -- ----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.kk_bump_version()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
+DECLARE
+  v_headers_raw text;
+  v_rpc_ver     text;
+  v_hdr_ver     text;
+  v_expected    bigint;
 BEGIN
+  -- (a) Nếu body UPDATE gửi version khác OLD.version -> xung đột ngay (40001)
+  IF NEW.version IS DISTINCT FROM OLD.version THEN
+    RAISE EXCEPTION 'kk_version_conflict: version gửi (%) khác version hiện tại (%)',
+      NEW.version, OLD.version
+      USING ERRCODE = '40001';
+  END IF;
+
+  -- (b) Kiểm tra expected version từ RPC kk_update_versioned hoặc header PostgREST
+  v_rpc_ver := nullif(current_setting('kk.expected_version', true), '');
+  IF v_rpc_ver IS NOT NULL THEN
+    BEGIN
+      v_expected := v_rpc_ver::bigint;
+    EXCEPTION WHEN invalid_text_representation THEN
+      RAISE EXCEPTION 'kk_version_conflict: kk.expected_version không hợp lệ'
+        USING ERRCODE = '40001';
+    END;
+    IF v_expected IS DISTINCT FROM OLD.version THEN
+      RAISE EXCEPTION 'kk_version_conflict: expected_version (%) khác version hiện tại (%)',
+        v_expected, OLD.version
+        USING ERRCODE = '40001';
+    END IF;
+  ELSE
+    v_headers_raw := nullif(current_setting('request.headers', true), '');
+    IF v_headers_raw IS NOT NULL THEN
+      BEGIN
+        v_hdr_ver := nullif(btrim(v_headers_raw::jsonb ->> 'x-kk-expected-version'), '');
+      EXCEPTION WHEN others THEN
+        v_hdr_ver := NULL;
+      END;
+      IF v_hdr_ver IS NULL THEN
+        RAISE EXCEPTION 'kk_version_required: UPDATE qua PostgREST bắt buộc dùng RPC kk_update_versioned hoặc header x-kk-expected-version khớp version (%)',
+          OLD.version
+          USING ERRCODE = '40001';
+      END IF;
+      BEGIN
+        v_expected := v_hdr_ver::bigint;
+      EXCEPTION WHEN invalid_text_representation THEN
+        RAISE EXCEPTION 'kk_version_conflict: header x-kk-expected-version không hợp lệ (%)' , v_hdr_ver
+          USING ERRCODE = '40001';
+      END;
+      IF v_expected IS DISTINCT FROM OLD.version THEN
+        RAISE EXCEPTION 'kk_version_conflict: header x-kk-expected-version (%) khác version hiện tại (%)',
+          v_expected, OLD.version
+          USING ERRCODE = '40001';
+      END IF;
+    END IF;
+  END IF;
+
   NEW.version := OLD.version + 1;
   NEW.updated_at := now();
   RETURN NEW;
@@ -352,7 +463,8 @@ BEGIN
   RETURN NEW;
 END $$;
 
--- L2 (đã sửa): KHÔNG kiểm tra NEW.version / NEW.updated_at vì kk_bump_version quản lý.
+-- P0-3: dinh_muc KHÔNG sửa được id, created_at, workspace_id, warehouse_id, entity_key, material_code, unit, payload
+-- (version do kk_bump_version kiểm tra riêng ở tầng DB với 40001)
 CREATE OR REPLACE FUNCTION public.kk_bom_guard_dinh_muc()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -374,12 +486,107 @@ BEGIN
   RETURN NEW;
 END $$;
 
--- Thu hồi EXECUTE trực tiếp cho các trigger function
+-- P0-4: RPC nguyên tử SECURITY INVOKER (tôn trọng 100% RLS + trigger + khóa dòng FOR UPDATE)
+CREATE OR REPLACE FUNCTION public.kk_update_versioned(
+  p_table            text,
+  p_workspace_id     text,
+  p_entity_key       text,
+  p_expected_version bigint,
+  p_patch            jsonb
+)
+RETURNS TABLE (id uuid, version bigint, entity_key text)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
+AS $$
+DECLARE
+  v_allowed_tables constant text[] := ARRAY[
+    'kk_material','kk_bom','kk_order','kk_inventory','kk_norm',
+    'kk_production_order','kk_product_mapping','kk_chemical_norm',
+    'kk_import_meta','kk_workshop_count','kk_material_issue'
+  ];
+  v_cols text[];
+  v_set_parts text[] := ARRAY[]::text[];
+  v_col text;
+  v_val jsonb;
+  v_found_id uuid;
+  v_found_ver bigint;
+  v_sql text;
+BEGIN
+  IF NOT (p_table = ANY(v_allowed_tables)) THEN
+    RAISE EXCEPTION 'kk_update_versioned: bảng không hợp lệ (%)' , p_table USING ERRCODE = '42501';
+  END IF;
+  IF p_expected_version IS NULL OR p_expected_version < 1 THEN
+    RAISE EXCEPTION 'kk_version_required: p_expected_version bắt buộc >= 1' USING ERRCODE = '40001';
+  END IF;
+
+  -- Danh sách cột được phép patch (không cho chạm id/workspace_id/warehouse_id/entity_key/created_at/version/updated_at)
+  v_cols := CASE p_table
+    WHEN 'kk_material'         THEN ARRAY['material_code','unit','payload']
+    WHEN 'kk_bom'              THEN ARRAY['material_code','unit','rate','received_warehouse_id','cong_doan','payload']
+    WHEN 'kk_order'            THEN ARRAY['order_code','payload']
+    WHEN 'kk_inventory'        THEN ARRAY['material_code','unit','qty','payload']
+    WHEN 'kk_norm'             THEN ARRAY['material_code','unit','payload']
+    WHEN 'kk_production_order' THEN ARRAY['po_code','payload']
+    WHEN 'kk_product_mapping'  THEN ARRAY['product_code','payload']
+    WHEN 'kk_chemical_norm'    THEN ARRAY['chemical_code','unit','payload']
+    WHEN 'kk_import_meta'      THEN ARRAY['meta_key','payload']
+    WHEN 'kk_workshop_count'   THEN ARRAY['material_code','unit','normalized_color','qty','payload']
+    WHEN 'kk_material_issue'   THEN ARRAY['po','stage','material_code','unit','normalized_color','issue_code','payload']
+  END;
+
+  -- Khóa dòng FOR UPDATE để chống ghi đè đồng thời
+  EXECUTE format('SELECT t.id, t.version FROM public.%I t WHERE t.workspace_id = $1 AND t.entity_key = $2 FOR UPDATE', p_table)
+    INTO v_found_id, v_found_ver
+    USING p_workspace_id, p_entity_key;
+
+  IF v_found_id IS NULL THEN
+    RAISE EXCEPTION 'kk_not_found_or_denied: không tìm thấy dòng hoặc không có quyền cập nhật % khóa %', p_table, p_entity_key
+      USING ERRCODE = '42501';
+  END IF;
+  IF v_found_ver IS DISTINCT FROM p_expected_version THEN
+    RAISE EXCEPTION 'kk_version_conflict: version hiện tại (%) khác expected_version (%) ở % khóa %',
+      v_found_ver, p_expected_version, p_table, p_entity_key
+      USING ERRCODE = '40001';
+  END IF;
+
+  FOREACH v_col IN ARRAY v_cols LOOP
+    IF p_patch ? v_col THEN
+      v_val := p_patch -> v_col;
+      IF jsonb_typeof(v_val) = 'null' THEN
+        v_set_parts := array_append(v_set_parts, format('%I = NULL', v_col));
+      ELSIF v_col = 'payload' THEN
+        v_set_parts := array_append(v_set_parts, format('%I = ($1 -> %L)::jsonb', v_col, v_col));
+      ELSIF v_col IN ('rate','qty') THEN
+        v_set_parts := array_append(v_set_parts, format('%I = ($1 ->> %L)::numeric', v_col, v_col));
+      ELSE
+        v_set_parts := array_append(v_set_parts, format('%I = ($1 ->> %L)::text', v_col, v_col));
+      END IF;
+    END IF;
+  END LOOP;
+
+  IF array_length(v_set_parts, 1) IS NULL THEN
+    RAISE EXCEPTION 'kk_update_versioned: không có cột hợp lệ để cập nhật' USING ERRCODE = '22023';
+  END IF;
+
+  PERFORM set_config('kk.expected_version', p_expected_version::text, true);
+
+  v_sql := format(
+    'UPDATE public.%I SET %s WHERE workspace_id = $2 AND entity_key = $3 AND version = $4 RETURNING id, version, entity_key',
+    p_table,
+    array_to_string(v_set_parts, ', ')
+  );
+  RETURN QUERY EXECUTE v_sql USING p_patch, p_workspace_id, p_entity_key, p_expected_version;
+
+  PERFORM set_config('kk.expected_version', '', true);
+END $$;
+
 REVOKE ALL ON FUNCTION public.kk_bump_version() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.kk_guard_warehouse_move() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.kk_bom_guard_dinh_muc() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.kk_update_versioned(text, text, text, bigint, jsonb) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.kk_update_versioned(text, text, text, bigint, jsonb) TO authenticated;
 
--- Gắn trigger lên kk_bom và 10 bảng nghiệp vụ còn lại
 DROP TRIGGER IF EXISTS kk_bom_guard_dinh_muc_trg ON public.kk_bom;
 CREATE TRIGGER kk_bom_guard_dinh_muc_trg
   BEFORE UPDATE ON public.kk_bom
@@ -401,7 +608,7 @@ BEGIN
 END $$;
 
 -- ----------------------------------------------------------------------------
--- 5. RLS ENABLE + FORCE mọi bảng kk_*; REVOKE ALL từ PUBLIC, anon; GRANT tối thiểu
+-- 5. RLS ENABLE + FORCE; REVOKE ALL PUBLIC/anon; GRANT tối thiểu
 -- ----------------------------------------------------------------------------
 DO $$
 DECLARE t text;
@@ -417,7 +624,6 @@ BEGIN
     EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC, anon, authenticated', t);
   END LOOP;
 
-  -- Nghiệp vụ: authenticated chỉ cần SELECT, INSERT, UPDATE, DELETE (RLS chặn theo vai — chỉ he_thong có policy DELETE)
   FOREACH t IN ARRAY ARRAY[
     'kk_user_roles','kk_material','kk_bom','kk_order','kk_inventory','kk_norm',
     'kk_production_order','kk_product_mapping','kk_chemical_norm',
@@ -427,7 +633,6 @@ BEGIN
     EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO authenticated', t);
   END LOOP;
 
-  -- Audit log: append-only ngay cả ở tầng GRANT (không cấp UPDATE/DELETE/TRUNCATE)
   GRANT SELECT, INSERT ON TABLE public.kk_audit_log TO authenticated;
 END $$;
 
@@ -435,133 +640,203 @@ REVOKE ALL ON SEQUENCE public.kk_audit_log_id_seq FROM PUBLIC, anon, authenticat
 GRANT USAGE, SELECT ON SEQUENCE public.kk_audit_log_id_seq TO authenticated;
 
 -- ----------------------------------------------------------------------------
--- 6. Policies RLS cho 14 bảng kk_*
---    - viewer: chỉ SELECT trong phạm vi kho được gán
---    - dinh_muc: SELECT trong phạm vi kho + UPDATE kk_bom (trigger chặn cột cấm)
---    - hoa_mau / laf / lvf / thu_mua: SELECT + INSERT + UPDATE đúng kho được gán
---      (KHÔNG có policy DELETE theo luật không xóa dữ liệu)
---    - he_thong: toàn quyền xuyên kho trên bảng nghiệp vụ/role/migration_log;
---      riêng kk_audit_log chỉ INSERT + SELECT (không UPDATE/DELETE mọi vai)
+-- 6. Policies RLS — P0-1 (workspace) + P0-2 (ma trận quyền ghi/xóa riêng từng vai)
 -- ----------------------------------------------------------------------------
+-- Dọn sạch policy cũ từ 0b754ef (nếu upgrade)
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY[
+    'kk_material','kk_bom','kk_order','kk_inventory','kk_norm',
+    'kk_production_order','kk_product_mapping','kk_chemical_norm',
+    'kk_import_meta','kk_workshop_count','kk_material_issue'
+  ] LOOP
+    EXECUTE format('DROP POLICY IF EXISTS p_%1$s_select ON public.%1$I', t);
+    EXECUTE format('DROP POLICY IF EXISTS p_%1$s_write ON public.%1$I', t);
+    EXECUTE format('DROP POLICY IF EXISTS p_%1$s_insert ON public.%1$I', t);
+    EXECUTE format('DROP POLICY IF EXISTS p_%1$s_update ON public.%1$I', t);
+    EXECUTE format('DROP POLICY IF EXISTS p_%1$s_he_thong_delete ON public.%1$I', t);
+  END LOOP;
+END $$;
+DROP POLICY IF EXISTS p_kk_bom_dinh_muc_update ON public.kk_bom;
 
--- ==== kk_user_roles ====
+-- ==== kk_user_roles: self_select + he_thong chỉ quản lý user trong workspace của mình ====
 DROP POLICY IF EXISTS p_kk_user_roles_he_thong_all ON public.kk_user_roles;
 CREATE POLICY p_kk_user_roles_he_thong_all ON public.kk_user_roles
   FOR ALL TO authenticated
-  USING (public.kk_my_role() = 'he_thong')
-  WITH CHECK (public.kk_my_role() = 'he_thong');
+  USING (
+    public.kk_my_role() = 'he_thong'
+    AND array_length(workspace_ids, 1) >= 1
+    AND workspace_ids <@ public.kk_my_workspaces()
+  )
+  WITH CHECK (
+    public.kk_my_role() = 'he_thong'
+    AND array_length(workspace_ids, 1) >= 1
+    AND workspace_ids <@ public.kk_my_workspaces()
+  );
 
 DROP POLICY IF EXISTS p_kk_user_roles_self_select ON public.kk_user_roles;
 CREATE POLICY p_kk_user_roles_self_select ON public.kk_user_roles
   FOR SELECT TO authenticated
   USING (user_id = auth.uid());
 
--- ==== Bảng nghiệp vụ có thể có dòng chung (allow_shared = true) ====
+-- ==== SELECT & DELETE (chỉ he_thong đúng workspace được DELETE) ====
 DO $$
-DECLARE
-  t text;
-  shared_tables text[] := ARRAY[
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY[
     'kk_material','kk_bom','kk_order','kk_inventory','kk_norm',
     'kk_production_order','kk_product_mapping','kk_import_meta'
-  ];
-BEGIN
-  FOREACH t IN ARRAY shared_tables LOOP
-    EXECUTE format('DROP POLICY IF EXISTS p_%1$s_select ON public.%1$I', t);
+  ] LOOP
     EXECUTE format(
       'CREATE POLICY p_%1$s_select ON public.%1$I FOR SELECT TO authenticated '
-      'USING (public.kk_can_access_warehouse(warehouse_id, true))', t);
-
-    EXECUTE format('DROP POLICY IF EXISTS p_%1$s_write ON public.%1$I', t);
-    EXECUTE format('DROP POLICY IF EXISTS p_%1$s_insert ON public.%1$I', t);
-    EXECUTE format(
-      'CREATE POLICY p_%1$s_insert ON public.%1$I FOR INSERT TO authenticated '
-      'WITH CHECK (public.kk_my_role() IN (''he_thong'',''hoa_mau'',''laf'',''lvf'',''thu_mua'') '
-      'AND public.kk_can_access_warehouse(warehouse_id, true))', t);
-
-    EXECUTE format('DROP POLICY IF EXISTS p_%1$s_update ON public.%1$I', t);
-    EXECUTE format(
-      'CREATE POLICY p_%1$s_update ON public.%1$I FOR UPDATE TO authenticated '
-      'USING (public.kk_my_role() IN (''he_thong'',''hoa_mau'',''laf'',''lvf'',''thu_mua'') '
-      'AND public.kk_can_access_warehouse(warehouse_id, true)) '
-      'WITH CHECK (public.kk_my_role() IN (''he_thong'',''hoa_mau'',''laf'',''lvf'',''thu_mua'') '
-      'AND public.kk_can_access_warehouse(warehouse_id, true))', t);
-
-    EXECUTE format('DROP POLICY IF EXISTS p_%1$s_he_thong_delete ON public.%1$I', t);
+      'USING (public.kk_can_access_scope(workspace_id, warehouse_id, true))', t);
     EXECUTE format(
       'CREATE POLICY p_%1$s_he_thong_delete ON public.%1$I FOR DELETE TO authenticated '
-      'USING (public.kk_my_role() = ''he_thong'')', t);
+      'USING (public.kk_my_role() = ''he_thong'' AND public.kk_is_workspace_member(workspace_id))', t);
+  END LOOP;
+
+  FOREACH t IN ARRAY ARRAY['kk_chemical_norm','kk_workshop_count','kk_material_issue'] LOOP
+    EXECUTE format(
+      'CREATE POLICY p_%1$s_select ON public.%1$I FOR SELECT TO authenticated '
+      'USING (public.kk_can_access_scope(workspace_id, warehouse_id, false))', t);
+    EXECUTE format(
+      'CREATE POLICY p_%1$s_he_thong_delete ON public.%1$I FOR DELETE TO authenticated '
+      'USING (public.kk_my_role() = ''he_thong'' AND public.kk_is_workspace_member(workspace_id))', t);
   END LOOP;
 END $$;
 
--- Policy UPDATE riêng cho dinh_muc trên kk_bom (trigger kk_bom_guard_dinh_muc chặn cột cấm)
-DROP POLICY IF EXISTS p_kk_bom_dinh_muc_update ON public.kk_bom;
-CREATE POLICY p_kk_bom_dinh_muc_update ON public.kk_bom
-  FOR UPDATE TO authenticated
-  USING (
-    public.kk_my_role() = 'dinh_muc'
-    AND public.kk_can_access_warehouse(warehouse_id, true)
-  )
-  WITH CHECK (
-    public.kk_my_role() = 'dinh_muc'
-    AND public.kk_can_access_warehouse(warehouse_id, true)
-  );
+-- ==== MA TRẬN GHI (INSERT/UPDATE) RIÊNG BIỆT CHO TỪNG BẢNG ====
+-- 1) kk_material: he_thong, thu_mua
+CREATE POLICY p_kk_material_insert ON public.kk_material FOR INSERT TO authenticated
+  WITH CHECK (public.kk_my_role() IN ('he_thong','thu_mua') AND public.kk_can_access_scope(workspace_id, warehouse_id, true));
+CREATE POLICY p_kk_material_update ON public.kk_material FOR UPDATE TO authenticated
+  USING (public.kk_my_role() IN ('he_thong','thu_mua') AND public.kk_can_access_scope(workspace_id, warehouse_id, true))
+  WITH CHECK (public.kk_my_role() IN ('he_thong','thu_mua') AND public.kk_can_access_scope(workspace_id, warehouse_id, true));
 
--- ==== Bảng bắt buộc theo kho cụ thể (allow_shared = false) ====
-DO $$
-DECLARE
-  t text;
-  wh_tables text[] := ARRAY[
-    'kk_chemical_norm','kk_workshop_count','kk_material_issue'
-  ];
-BEGIN
-  FOREACH t IN ARRAY wh_tables LOOP
-    EXECUTE format('DROP POLICY IF EXISTS p_%1$s_select ON public.%1$I', t);
-    EXECUTE format(
-      'CREATE POLICY p_%1$s_select ON public.%1$I FOR SELECT TO authenticated '
-      'USING (public.kk_can_access_warehouse(warehouse_id, false))', t);
+-- 2) kk_bom: INSERT chỉ he_thong; UPDATE he_thong (đầy đủ) + dinh_muc (chỉ 3 cột qua trigger)
+CREATE POLICY p_kk_bom_insert ON public.kk_bom FOR INSERT TO authenticated
+  WITH CHECK (public.kk_my_role() = 'he_thong' AND public.kk_is_workspace_member(workspace_id));
+CREATE POLICY p_kk_bom_update ON public.kk_bom FOR UPDATE TO authenticated
+  USING (public.kk_my_role() = 'he_thong' AND public.kk_is_workspace_member(workspace_id))
+  WITH CHECK (public.kk_my_role() = 'he_thong' AND public.kk_is_workspace_member(workspace_id));
+CREATE POLICY p_kk_bom_dinh_muc_update ON public.kk_bom FOR UPDATE TO authenticated
+  USING (public.kk_my_role() = 'dinh_muc' AND public.kk_can_access_scope(workspace_id, warehouse_id, true))
+  WITH CHECK (public.kk_my_role() = 'dinh_muc' AND public.kk_can_access_scope(workspace_id, warehouse_id, true));
 
-    EXECUTE format('DROP POLICY IF EXISTS p_%1$s_write ON public.%1$I', t);
-    EXECUTE format('DROP POLICY IF EXISTS p_%1$s_insert ON public.%1$I', t);
-    EXECUTE format(
-      'CREATE POLICY p_%1$s_insert ON public.%1$I FOR INSERT TO authenticated '
-      'WITH CHECK (public.kk_my_role() IN (''he_thong'',''hoa_mau'',''laf'',''lvf'',''thu_mua'') '
-      'AND public.kk_can_access_warehouse(warehouse_id, false))', t);
+-- 3) kk_order: he_thong, thu_mua
+CREATE POLICY p_kk_order_insert ON public.kk_order FOR INSERT TO authenticated
+  WITH CHECK (public.kk_my_role() IN ('he_thong','thu_mua') AND public.kk_can_access_scope(workspace_id, warehouse_id, true));
+CREATE POLICY p_kk_order_update ON public.kk_order FOR UPDATE TO authenticated
+  USING (public.kk_my_role() IN ('he_thong','thu_mua') AND public.kk_can_access_scope(workspace_id, warehouse_id, true))
+  WITH CHECK (public.kk_my_role() IN ('he_thong','thu_mua') AND public.kk_can_access_scope(workspace_id, warehouse_id, true));
 
-    EXECUTE format('DROP POLICY IF EXISTS p_%1$s_update ON public.%1$I', t);
-    EXECUTE format(
-      'CREATE POLICY p_%1$s_update ON public.%1$I FOR UPDATE TO authenticated '
-      'USING (public.kk_my_role() IN (''he_thong'',''hoa_mau'',''laf'',''lvf'',''thu_mua'') '
-      'AND public.kk_can_access_warehouse(warehouse_id, false)) '
-      'WITH CHECK (public.kk_my_role() IN (''he_thong'',''hoa_mau'',''laf'',''lvf'',''thu_mua'') '
-      'AND public.kk_can_access_warehouse(warehouse_id, false))', t);
+-- 4) kk_inventory: he_thong, hoa_mau (HOA_MAU*), laf (LAF), lvf (LVF)
+CREATE POLICY p_kk_inventory_insert ON public.kk_inventory FOR INSERT TO authenticated
+  WITH CHECK (public.kk_my_role() IN ('he_thong','hoa_mau','laf','lvf')
+              AND public.kk_can_access_scope(workspace_id, warehouse_id, false)
+              AND public.kk_role_owns_warehouse(warehouse_id));
+CREATE POLICY p_kk_inventory_update ON public.kk_inventory FOR UPDATE TO authenticated
+  USING (public.kk_my_role() IN ('he_thong','hoa_mau','laf','lvf')
+         AND public.kk_can_access_scope(workspace_id, warehouse_id, false)
+         AND public.kk_role_owns_warehouse(warehouse_id))
+  WITH CHECK (public.kk_my_role() IN ('he_thong','hoa_mau','laf','lvf')
+              AND public.kk_can_access_scope(workspace_id, warehouse_id, false)
+              AND public.kk_role_owns_warehouse(warehouse_id));
 
-    EXECUTE format('DROP POLICY IF EXISTS p_%1$s_he_thong_delete ON public.%1$I', t);
-    EXECUTE format(
-      'CREATE POLICY p_%1$s_he_thong_delete ON public.%1$I FOR DELETE TO authenticated '
-      'USING (public.kk_my_role() = ''he_thong'')', t);
-  END LOOP;
-END $$;
+-- 5) kk_norm (định mức BTP): he_thong, dinh_muc
+CREATE POLICY p_kk_norm_insert ON public.kk_norm FOR INSERT TO authenticated
+  WITH CHECK (public.kk_my_role() IN ('he_thong','dinh_muc') AND public.kk_can_access_scope(workspace_id, warehouse_id, true));
+CREATE POLICY p_kk_norm_update ON public.kk_norm FOR UPDATE TO authenticated
+  USING (public.kk_my_role() IN ('he_thong','dinh_muc') AND public.kk_can_access_scope(workspace_id, warehouse_id, true))
+  WITH CHECK (public.kk_my_role() IN ('he_thong','dinh_muc') AND public.kk_can_access_scope(workspace_id, warehouse_id, true));
 
--- ==== kk_migration_log: chỉ he_thong ====
+-- 6) kk_production_order: he_thong, thu_mua, laf (LAF/chung), lvf (LVF/chung)
+CREATE POLICY p_kk_production_order_insert ON public.kk_production_order FOR INSERT TO authenticated
+  WITH CHECK (public.kk_my_role() IN ('he_thong','thu_mua','laf','lvf')
+              AND public.kk_can_access_scope(workspace_id, warehouse_id, true)
+              AND (public.kk_my_role() IN ('he_thong','thu_mua') OR warehouse_id = '' OR public.kk_role_owns_warehouse(warehouse_id)));
+CREATE POLICY p_kk_production_order_update ON public.kk_production_order FOR UPDATE TO authenticated
+  USING (public.kk_my_role() IN ('he_thong','thu_mua','laf','lvf')
+         AND public.kk_can_access_scope(workspace_id, warehouse_id, true)
+         AND (public.kk_my_role() IN ('he_thong','thu_mua') OR warehouse_id = '' OR public.kk_role_owns_warehouse(warehouse_id)))
+  WITH CHECK (public.kk_my_role() IN ('he_thong','thu_mua','laf','lvf')
+              AND public.kk_can_access_scope(workspace_id, warehouse_id, true)
+              AND (public.kk_my_role() IN ('he_thong','thu_mua') OR warehouse_id = '' OR public.kk_role_owns_warehouse(warehouse_id)));
+
+-- 7) kk_product_mapping: he_thong, dinh_muc, thu_mua
+CREATE POLICY p_kk_product_mapping_insert ON public.kk_product_mapping FOR INSERT TO authenticated
+  WITH CHECK (public.kk_my_role() IN ('he_thong','dinh_muc','thu_mua') AND public.kk_can_access_scope(workspace_id, warehouse_id, true));
+CREATE POLICY p_kk_product_mapping_update ON public.kk_product_mapping FOR UPDATE TO authenticated
+  USING (public.kk_my_role() IN ('he_thong','dinh_muc','thu_mua') AND public.kk_can_access_scope(workspace_id, warehouse_id, true))
+  WITH CHECK (public.kk_my_role() IN ('he_thong','dinh_muc','thu_mua') AND public.kk_can_access_scope(workspace_id, warehouse_id, true));
+
+-- 8) kk_chemical_norm: he_thong, hoa_mau (HOA_MAU_LAF/HOA_MAU_LVF), dinh_muc
+CREATE POLICY p_kk_chemical_norm_insert ON public.kk_chemical_norm FOR INSERT TO authenticated
+  WITH CHECK (public.kk_my_role() IN ('he_thong','hoa_mau','dinh_muc')
+              AND public.kk_can_access_scope(workspace_id, warehouse_id, false)
+              AND public.kk_role_owns_warehouse(warehouse_id));
+CREATE POLICY p_kk_chemical_norm_update ON public.kk_chemical_norm FOR UPDATE TO authenticated
+  USING (public.kk_my_role() IN ('he_thong','hoa_mau','dinh_muc')
+         AND public.kk_can_access_scope(workspace_id, warehouse_id, false)
+         AND public.kk_role_owns_warehouse(warehouse_id))
+  WITH CHECK (public.kk_my_role() IN ('he_thong','hoa_mau','dinh_muc')
+              AND public.kk_can_access_scope(workspace_id, warehouse_id, false)
+              AND public.kk_role_owns_warehouse(warehouse_id));
+
+-- 9) kk_import_meta: he_thong, thu_mua
+CREATE POLICY p_kk_import_meta_insert ON public.kk_import_meta FOR INSERT TO authenticated
+  WITH CHECK (public.kk_my_role() IN ('he_thong','thu_mua') AND public.kk_can_access_scope(workspace_id, warehouse_id, true));
+CREATE POLICY p_kk_import_meta_update ON public.kk_import_meta FOR UPDATE TO authenticated
+  USING (public.kk_my_role() IN ('he_thong','thu_mua') AND public.kk_can_access_scope(workspace_id, warehouse_id, true))
+  WITH CHECK (public.kk_my_role() IN ('he_thong','thu_mua') AND public.kk_can_access_scope(workspace_id, warehouse_id, true));
+
+-- 10) kk_workshop_count: he_thong, hoa_mau (HOA_MAU*), laf (LAF), lvf (LVF) — thu_mua CHỈ ĐỌC
+CREATE POLICY p_kk_workshop_count_insert ON public.kk_workshop_count FOR INSERT TO authenticated
+  WITH CHECK (public.kk_my_role() IN ('he_thong','hoa_mau','laf','lvf')
+              AND public.kk_can_access_scope(workspace_id, warehouse_id, false)
+              AND public.kk_role_owns_warehouse(warehouse_id));
+CREATE POLICY p_kk_workshop_count_update ON public.kk_workshop_count FOR UPDATE TO authenticated
+  USING (public.kk_my_role() IN ('he_thong','hoa_mau','laf','lvf')
+         AND public.kk_can_access_scope(workspace_id, warehouse_id, false)
+         AND public.kk_role_owns_warehouse(warehouse_id))
+  WITH CHECK (public.kk_my_role() IN ('he_thong','hoa_mau','laf','lvf')
+              AND public.kk_can_access_scope(workspace_id, warehouse_id, false)
+              AND public.kk_role_owns_warehouse(warehouse_id));
+
+-- 11) kk_material_issue: he_thong, thu_mua, hoa_mau (HOA_MAU*), laf (LAF), lvf (LVF)
+CREATE POLICY p_kk_material_issue_insert ON public.kk_material_issue FOR INSERT TO authenticated
+  WITH CHECK (public.kk_my_role() IN ('he_thong','thu_mua','hoa_mau','laf','lvf')
+              AND public.kk_can_access_scope(workspace_id, warehouse_id, false)
+              AND public.kk_role_owns_warehouse(warehouse_id));
+CREATE POLICY p_kk_material_issue_update ON public.kk_material_issue FOR UPDATE TO authenticated
+  USING (public.kk_my_role() IN ('he_thong','thu_mua','hoa_mau','laf','lvf')
+         AND public.kk_can_access_scope(workspace_id, warehouse_id, false)
+         AND public.kk_role_owns_warehouse(warehouse_id))
+  WITH CHECK (public.kk_my_role() IN ('he_thong','thu_mua','hoa_mau','laf','lvf')
+              AND public.kk_can_access_scope(workspace_id, warehouse_id, false)
+              AND public.kk_role_owns_warehouse(warehouse_id));
+
+-- ==== kk_migration_log: chỉ he_thong trong workspace của mình ====
 DROP POLICY IF EXISTS p_kk_migration_log_he_thong_all ON public.kk_migration_log;
 CREATE POLICY p_kk_migration_log_he_thong_all ON public.kk_migration_log
   FOR ALL TO authenticated
-  USING (public.kk_my_role() = 'he_thong')
-  WITH CHECK (public.kk_my_role() = 'he_thong');
+  USING (public.kk_my_role() = 'he_thong' AND public.kk_is_workspace_member(workspace_id))
+  WITH CHECK (public.kk_my_role() = 'he_thong' AND public.kk_is_workspace_member(workspace_id));
 
--- ==== kk_audit_log: append-only, chỉ he_thong INSERT + SELECT ====
+-- ==== kk_audit_log: append-only, chỉ he_thong trong workspace của mình ====
 DROP POLICY IF EXISTS p_kk_audit_log_he_thong_select ON public.kk_audit_log;
 CREATE POLICY p_kk_audit_log_he_thong_select ON public.kk_audit_log
   FOR SELECT TO authenticated
-  USING (public.kk_my_role() = 'he_thong');
+  USING (public.kk_my_role() = 'he_thong' AND public.kk_is_workspace_member(workspace_id));
 
 DROP POLICY IF EXISTS p_kk_audit_log_he_thong_insert ON public.kk_audit_log;
 CREATE POLICY p_kk_audit_log_he_thong_insert ON public.kk_audit_log
   FOR INSERT TO authenticated
-  WITH CHECK (public.kk_my_role() = 'he_thong');
+  WITH CHECK (public.kk_my_role() = 'he_thong' AND public.kk_is_workspace_member(workspace_id));
 
 -- ----------------------------------------------------------------------------
--- 7. Realtime publication (chỉ gắn khi publication supabase_realtime tồn tại)
+-- 7. Realtime publication (chỉ khi supabase_realtime tồn tại)
 -- ----------------------------------------------------------------------------
 DO $$
 DECLARE t text;
@@ -585,95 +860,30 @@ END $$;
 COMMIT;
 
 -- ============================================================================
--- 8. CÂU SELECT KIỂM TRA SAU KHI CHẠY (chạy bằng role postgres)
+-- 8. Kiểm tra cuối file + mẫu gán vai trò theo UUID (gồm workspace_ids)
 -- ============================================================================
--- 8a. Bảng kk_* Wave 3 tồn tại (kỳ vọng: 14 dòng; nếu đã chạy Wave 4: 16 dòng)
-SELECT table_name
-FROM information_schema.tables
-WHERE table_schema = 'public' AND table_name LIKE 'kk\_%' ESCAPE '\'
-ORDER BY table_name;
-
--- 8b. RLS bật + FORCE trên mọi bảng kk_* (tất cả rls_enabled = true, rls_forced = true)
 SELECT c.relname AS table_name, c.relrowsecurity AS rls_enabled, c.relforcerowsecurity AS rls_forced
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = 'public' AND c.relname LIKE 'kk\_%' ESCAPE '\' AND c.relkind = 'r'
 ORDER BY c.relname;
 
--- 8c. Số policy theo bảng
---     (Wave 3: 8 bảng shared = 4, kk_bom = 5, 3 bảng wh = 4, kk_user_roles = 2,
---      kk_migration_log = 1, kk_audit_log = 2)
-SELECT schemaname, tablename, count(*) AS policy_count
-FROM pg_policies
-WHERE schemaname = 'public' AND tablename LIKE 'kk\_%' ESCAPE '\'
-GROUP BY schemaname, tablename
-ORDER BY tablename;
-
--- 8d. anon KHÔNG có quyền trên bảng kk_* (kỳ vọng: 0 dòng)
 SELECT table_name, privilege_type
 FROM information_schema.role_table_grants
-WHERE grantee = 'anon' AND table_schema = 'public' AND table_name LIKE 'kk\_%' ESCAPE '\';
+WHERE grantee IN ('anon','PUBLIC') AND table_schema = 'public' AND table_name LIKE 'kk\_%' ESCAPE '\';
 
--- 8e. PUBLIC KHÔNG có quyền trên bảng kk_* (kỳ vọng: 0 dòng)
-SELECT table_name, privilege_type
-FROM information_schema.role_table_grants
-WHERE grantee = 'PUBLIC' AND table_schema = 'public' AND table_name LIKE 'kk\_%' ESCAPE '\';
-
--- 8f. authenticated KHÔNG có UPDATE/DELETE/TRUNCATE trên kk_audit_log (kỳ vọng: chỉ INSERT, SELECT)
-SELECT table_name, privilege_type
-FROM information_schema.role_table_grants
-WHERE grantee = 'authenticated' AND table_schema = 'public' AND table_name = 'kk_audit_log'
-ORDER BY privilege_type;
-
--- 8g. Trigger đã gắn
-SELECT event_object_table, trigger_name
-FROM information_schema.triggers
-WHERE trigger_schema = 'public' AND event_object_table LIKE 'kk\_%' ESCAPE '\'
-ORDER BY event_object_table, trigger_name;
-
--- ============================================================================
--- 9. TẮT ĐĂNG KÝ CÔNG KHAI TRONG SUPABASE AUTH (bắt buộc làm tay)
--- ============================================================================
---   Dashboard -> Authentication -> Providers -> Email -> TẮT "Allow new users to sign up"
---   Dashboard -> Authentication -> Sign In / Providers -> TẮT "Allow anonymous sign-ins"
---   Kiểm tra lại bằng REST (kỳ vọng HTTP 422 / signup_disabled):
---     curl -sS -X POST "$SUPABASE_URL/auth/v1/signup" \
---       -H "apikey: $SUPABASE_ANON_KEY" -H "Content-Type: application/json" \
---       -d '{"email":"probe@example.com","password":"probe-123456"}'
-
--- ============================================================================
--- 10. SQL MẪU GÁN VAI TRÒ THEO UUID (chạy bằng role postgres, KHÔNG chạy từ client)
--- ============================================================================
--- Thay UUID thật từ Authentication -> Users.
---
--- INSERT INTO public.kk_user_roles (user_id, role, warehouse_ids, note) VALUES
---   ('00000000-0000-0000-0000-000000000001', 'he_thong', '{}', 'Quản trị hệ thống (toàn quyền 4 kho)'),
---   ('00000000-0000-0000-0000-000000000002', 'hoa_mau',  ARRAY['HOA_MAU_LAF','HOA_MAU_LVF'], 'Kho Hóa mẫu'),
---   ('00000000-0000-0000-0000-000000000003', 'laf',      ARRAY['LAF'], 'Kho xưởng LAF'),
---   ('00000000-0000-0000-0000-000000000004', 'lvf',      ARRAY['LVF'], 'Kho xưởng LVF'),
---   ('00000000-0000-0000-0000-000000000005', 'dinh_muc', ARRAY['HOA_MAU_LAF','HOA_MAU_LVF','LAF','LVF'], 'Nhóm định mức'),
---   ('00000000-0000-0000-0000-000000000006', 'thu_mua',  ARRAY['HOA_MAU_LAF','HOA_MAU_LVF','LAF','LVF'], 'Nhóm thu mua'),
---   ('00000000-0000-0000-0000-000000000007', 'viewer',   ARRAY['HOA_MAU_LAF','HOA_MAU_LVF','LAF','LVF'], 'Chỉ xem')
+-- SQL mẫu gán 7 vai (chạy bằng postgres; thay UUID thật & workspace_id thật):
+-- INSERT INTO public.kk_user_roles (user_id, role, workspace_ids, warehouse_ids, note) VALUES
+--   ('00000000-0000-0000-0000-000000000001', 'he_thong', ARRAY['tvs-default'], '{}', 'Quản trị'),
+--   ('00000000-0000-0000-0000-000000000002', 'hoa_mau',  ARRAY['tvs-default'], ARRAY['HOA_MAU_LAF','HOA_MAU_LVF'], 'Hóa mẫu'),
+--   ('00000000-0000-0000-0000-000000000003', 'laf',      ARRAY['tvs-default'], ARRAY['LAF'], 'LAF'),
+--   ('00000000-0000-0000-0000-000000000004', 'lvf',      ARRAY['tvs-default'], ARRAY['LVF'], 'LVF'),
+--   ('00000000-0000-0000-0000-000000000005', 'dinh_muc', ARRAY['tvs-default'], ARRAY['HOA_MAU_LAF','HOA_MAU_LVF','LAF','LVF'], 'Định mức'),
+--   ('00000000-0000-0000-0000-000000000006', 'thu_mua',  ARRAY['tvs-default'], ARRAY['HOA_MAU_LAF','HOA_MAU_LVF','LAF','LVF'], 'Thu mua'),
+--   ('00000000-0000-0000-0000-000000000007', 'viewer',   ARRAY['tvs-default'], ARRAY['HOA_MAU_LAF','HOA_MAU_LVF','LAF','LVF'], 'Viewer')
 -- ON CONFLICT (user_id) DO UPDATE
 --   SET role = EXCLUDED.role,
+--       workspace_ids = EXCLUDED.workspace_ids,
 --       warehouse_ids = EXCLUDED.warehouse_ids,
 --       note = EXCLUDED.note,
 --       updated_at = now();
-
--- ============================================================================
--- 11. CÂU TEST RLS TỪNG VAI TRÒ + KẾT QUẢ KỲ VỌNG
---     Chạy trong transaction rồi ROLLBACK để không để lại dữ liệu rác.
--- ============================================================================
--- Test tự động đầy đủ có trong script kiểm thử cục bộ trên Postgres (xem báo cáo).
--- Mẫu chạy tay trên Supabase SQL Editor:
---   1) viewer: SELECT kk_workshop_count -> thấy kho được gán; INSERT/UPDATE/DELETE -> 42501 / 0 dòng.
---   2) dinh_muc: UPDATE kk_bom SET rate=2.0 -> UPDATE 1 (version +1);
---      UPDATE kk_bom SET material_code='HACK' -> ERROR 42501 kk_bom_guard_dinh_muc;
---      UPDATE kk_bom SET payload='{"x":1}' -> ERROR 42501 kk_bom_guard_dinh_muc.
---   3) laf (chỉ ['LAF']): SELECT kk_workshop_count WHERE warehouse_id='LVF' -> 0;
---      INSERT kk_workshop_count (warehouse_id='LVF') -> ERROR 42501.
---   4) anon: SELECT kk_material -> ERROR 42501 permission denied.
---   5) viewer tự nâng role: UPDATE kk_user_roles SET role='he_thong' -> UPDATE 0;
---      INSERT kk_user_roles -> ERROR 42501.
---   6) he_thong: UPDATE kk_audit_log / DELETE kk_audit_log -> ERROR 42501 permission denied.
---   7) Optimistic locking: UPDATE ... WHERE version=<cũ> -> UPDATE 0 (client ném ConflictError).

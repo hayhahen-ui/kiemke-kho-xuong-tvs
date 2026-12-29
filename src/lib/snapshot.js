@@ -122,38 +122,52 @@ export async function saveSnapshotCounts(client, workspaceId, snapshotId, rows) 
   return { count: inserted };
 }
 
-export async function lockSnapshot(client, snapshotId, expectedVersion) {
+async function setSnapshotStatus(client, snapshotId, targetStatus, expectedVersion) {
+  if (typeof client.rpc === 'function') {
+    const { data, error } = await client.rpc('kk_set_snapshot_status', {
+      p_snapshot_id: snapshotId,
+      p_target_status: targetStatus,
+      p_expected_version: expectedVersion,
+    });
+    if (error) {
+      const mapped = mapSupabaseError('kk_snapshots', 'update', error);
+      if (mapped instanceof ConflictError) throw new ConflictError('kk_snapshots', snapshotId, expectedVersion, null);
+      throw mapped;
+    }
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row) throw new ConflictError('kk_snapshots', snapshotId, expectedVersion, null);
+    if (row.status !== targetStatus) {
+      throw new Error(`kk_snapshots ${targetStatus}: status không đổi (${row.status})`);
+    }
+    return { snapshot: row, disclaimer: SNAPSHOT_DISCLAIMER };
+  }
+
   const { data, error } = await client
     .from('kk_snapshots')
-    .update({ status: SNAPSHOT_STATUS.LOCKED })
+    .update({ status: targetStatus, version: expectedVersion })
     .eq('id', snapshotId)
     .eq('version', expectedVersion)
-    .select('id,status,version,locked_by,locked_at,period_code')
+    .select('id,status,version,locked_by,locked_at,unlocked_by,unlocked_at,period_code')
     .maybeSingle();
 
-  if (error) throw mapSupabaseError('kk_snapshots', 'update', error);
+  if (error) {
+    const mapped = mapSupabaseError('kk_snapshots', 'update', error);
+    if (mapped instanceof ConflictError) throw new ConflictError('kk_snapshots', snapshotId, expectedVersion, null);
+    throw mapped;
+  }
   if (!data) throw new ConflictError('kk_snapshots', snapshotId, expectedVersion, null);
-  if (data.status !== SNAPSHOT_STATUS.LOCKED) {
-    throw new Error(`kk_snapshots lock: status không đổi (${data.status})`);
+  if (data.status !== targetStatus) {
+    throw new Error(`kk_snapshots ${targetStatus}: status không đổi (${data.status})`);
   }
   return { snapshot: data, disclaimer: SNAPSHOT_DISCLAIMER };
 }
 
-export async function unlockSnapshot(client, snapshotId, expectedVersion) {
-  const { data, error } = await client
-    .from('kk_snapshots')
-    .update({ status: SNAPSHOT_STATUS.OPEN })
-    .eq('id', snapshotId)
-    .eq('version', expectedVersion)
-    .select('id,status,version,unlocked_by,unlocked_at,period_code')
-    .maybeSingle();
+export async function lockSnapshot(client, snapshotId, expectedVersion) {
+  return setSnapshotStatus(client, snapshotId, SNAPSHOT_STATUS.LOCKED, expectedVersion);
+}
 
-  if (error) throw mapSupabaseError('kk_snapshots', 'update', error);
-  if (!data) throw new ConflictError('kk_snapshots', snapshotId, expectedVersion, null);
-  if (data.status !== SNAPSHOT_STATUS.OPEN) {
-    throw new Error(`kk_snapshots unlock: status không đổi (${data.status})`);
-  }
-  return { snapshot: data, disclaimer: SNAPSHOT_DISCLAIMER };
+export async function unlockSnapshot(client, snapshotId, expectedVersion) {
+  return setSnapshotStatus(client, snapshotId, SNAPSHOT_STATUS.OPEN, expectedVersion);
 }
 
 export async function exportSnapshotMeta(client, snapshotId) {
@@ -215,6 +229,20 @@ export async function exportSnapshotMeta(client, snapshotId) {
       version: Number(c.version),
     })),
   };
+}
+
+export function latestSnapshotForWarehouse(snapshots, warehouseId) {
+  if (!Array.isArray(snapshots) || !snapshots.length || !warehouseId) return null;
+  const matching = snapshots.filter((s) => Array.isArray(s.warehouse_ids) && s.warehouse_ids.includes(warehouseId));
+  if (!matching.length) return null;
+  matching.sort((a, b) => {
+    const tDiff = String(b.cutoff_at || '').localeCompare(String(a.cutoff_at || ''));
+    if (tDiff !== 0) return tDiff;
+    const cDiff = String(b.created_at || '').localeCompare(String(a.created_at || ''));
+    if (cDiff !== 0) return cDiff;
+    return String(b.id || '').localeCompare(String(a.id || ''));
+  });
+  return matching[0];
 }
 
 export function isCountEditable(snapshot) {

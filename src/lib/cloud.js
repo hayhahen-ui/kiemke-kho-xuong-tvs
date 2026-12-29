@@ -69,7 +69,10 @@ export function mapSupabaseError(table, op, error) {
   if (!error) return null;
   const code = String(error.code || '');
   const msg = error.message || String(error);
-  if (RLS_CODES.has(code) || /row-level security|permission denied/i.test(msg)) {
+  if (code === '40001' || /kk_version_conflict|kk_version_required/i.test(msg)) {
+    return new ConflictError(table, op, null, null);
+  }
+  if (RLS_CODES.has(code) || /row-level security|permission denied|kk_period_locked/i.test(msg)) {
     return new RlsError(table, op, code, msg);
   }
   return new Error(`${table} ${op}: [${code}] ${msg}`);
@@ -81,10 +84,13 @@ export function friendlyErrorMessage(err) {
     return `Dữ liệu đã bị người khác sửa (bảng ${err.table}, khóa ${err.key}). Bạn cần tải lại trang trước khi lưu tiếp.`;
   }
   if (err instanceof RlsError) {
-    if (err.op === 'insert' || err.op === 'update' || err.op === 'delete') {
-      return `Tài khoản của bạn không có quyền ghi vào ${err.table}. Chỉ vai he_thong và các vai nghiệp vụ được cấp đúng kho mới được ghi. Liên hệ quản trị để kiểm tra vai trò.`;
+    if (/kk_period_locked|kỳ.*khóa/i.test(err.message || '')) {
+      return `Kỳ kiểm kê hiện tại của kho đang khóa (${err.table}). Không thể ghi số đếm hoặc thực xuất cho đến khi he_thong mở khóa hoặc tạo kỳ mới.`;
     }
-    return `Tài khoản của bạn không có quyền đọc ${err.table}. Kiểm tra lại kho được gán.`;
+    if (err.op === 'insert' || err.op === 'update' || err.op === 'delete') {
+      return `Tài khoản của bạn không có quyền ghi vào ${err.table}. Chỉ vai he_thong và các vai nghiệp vụ được cấp đúng workspace/kho mới được ghi. Liên hệ quản trị để kiểm tra vai trò.`;
+    }
+    return `Tài khoản của bạn không có quyền đọc ${err.table}. Kiểm tra lại workspace và kho được gán.`;
   }
   const msg = err.message || String(err);
   if (/Trùng khóa/.test(msg)) return msg;
@@ -716,7 +722,6 @@ async function upsertChunk(client, table, chunk, workspaceId) {
   for (const rec of chunk) {
     const v = rec.version;
     if (Number.isInteger(v) && v >= 1) {
-      // Không gửi version trong body UPDATE (trigger kk_bump_version tự tăng OLD.version + 1)
       const row = recordToRow(table, workspaceId, rec, { includeVersion: false });
       toUpdate.push({ row, rec, expectedVersion: v });
     } else {
@@ -728,15 +733,57 @@ async function upsertChunk(client, table, chunk, workspaceId) {
   const results = [];
 
   for (const { row, expectedVersion } of toUpdate) {
+    if (typeof client.rpc === 'function') {
+      const patch = { ...row };
+      delete patch.workspace_id;
+      delete patch.warehouse_id;
+      delete patch.entity_key;
+      delete patch.version;
+      const { data, error } = await client.rpc('kk_update_versioned', {
+        p_table: table,
+        p_workspace_id: workspaceId,
+        p_entity_key: row.entity_key,
+        p_expected_version: expectedVersion,
+        p_patch: patch,
+      });
+      if (error) {
+        const code = String(error.code || '');
+        const msg = error.message || String(error);
+        if (code === '40001' || /kk_version_conflict|kk_version_required/i.test(msg)) {
+          throw new ConflictError(table, row.entity_key, expectedVersion, null);
+        }
+        throw mapSupabaseError(table, 'update', error);
+      }
+      const updatedRow = Array.isArray(data) ? data[0] : data;
+      if (!updatedRow) {
+        throw new ConflictError(table, row.entity_key, expectedVersion, null);
+      }
+      results.push({
+        table,
+        id: updatedRow.id,
+        entityKey: updatedRow.entity_key ?? row.entity_key,
+        version: Number(updatedRow.version),
+        op: 'update',
+      });
+      continue;
+    }
+
+    // Fallback khi client không có .rpc(): gửi cả version trong body (DB trigger kiểm tra 40001) VÀ .eq('version', expectedVersion)
+    const updateBody = { ...row, version: expectedVersion };
     const { data, error } = await client
       .from(table)
-      .update(row)
+      .update(updateBody)
       .eq('workspace_id', workspaceId)
       .eq('entity_key', row.entity_key)
       .eq('version', expectedVersion)
       .select('id,version,entity_key');
     const mapped = mapSupabaseError(table, 'update', error);
-    if (mapped) throw mapped;
+    if (mapped) {
+      if (mapped instanceof ConflictError) {
+        throw new ConflictError(table, row.entity_key, expectedVersion, null);
+      }
+      throw mapped;
+    }
     if (!data || data.length === 0) {
       let actual = null;
       try {
@@ -813,16 +860,36 @@ export async function updateBomAsDinhMuc(client, workspaceId, entityKey, expecte
   if (Object.keys(allowed).length === 0) {
     throw new Error('Không có trường hợp lệ để cập nhật định mức BOM (rate / receivedWarehouseId / congDoan).');
   }
+  if (typeof client.rpc === 'function') {
+    const { data, error } = await client.rpc('kk_update_versioned', {
+      p_table: 'kk_bom',
+      p_workspace_id: workspaceId,
+      p_entity_key: entityKey,
+      p_expected_version: expectedVersion,
+      p_patch: allowed,
+    });
+    if (error) {
+      const mapped = mapSupabaseError('kk_bom', 'update', error);
+      if (mapped instanceof ConflictError) throw new ConflictError('kk_bom', entityKey, expectedVersion, null);
+      throw mapped;
+    }
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row) throw new ConflictError('kk_bom', entityKey, expectedVersion, null);
+    return row;
+  }
   const { data, error } = await client
     .from('kk_bom')
-    .update(allowed)
+    .update({ ...allowed, version: expectedVersion })
     .eq('workspace_id', workspaceId)
     .eq('entity_key', entityKey)
     .eq('version', expectedVersion)
     .select('id,version,entity_key,rate,received_warehouse_id,cong_doan')
     .maybeSingle();
   const mapped = mapSupabaseError('kk_bom', 'update', error);
-  if (mapped) throw mapped;
+  if (mapped) {
+    if (mapped instanceof ConflictError) throw new ConflictError('kk_bom', entityKey, expectedVersion, null);
+    throw mapped;
+  }
   if (!data) throw new ConflictError('kk_bom', entityKey, expectedVersion, null);
   return data;
 }
@@ -834,28 +901,52 @@ export async function getMyRole(client) {
   try {
     const authRes = await client.auth?.getUser?.();
     const uid = authRes?.data?.user?.id;
-    if (!uid) return { role: null, warehouseIds: [] };
+    if (!uid) return { role: null, workspaceIds: [], warehouseIds: [] };
     const { data, error } = await client
       .from('kk_user_roles')
-      .select('role,warehouse_ids')
+      .select('role,workspace_ids,warehouse_ids')
       .eq('user_id', uid)
       .maybeSingle();
-    if (error || !data) return { role: null, warehouseIds: [] };
-    return { role: data.role ?? null, warehouseIds: data.warehouse_ids ?? [] };
+    if (error || !data) return { role: null, workspaceIds: [], warehouseIds: [] };
+    return {
+      role: data.role ?? null,
+      workspaceIds: data.workspace_ids ?? [],
+      warehouseIds: data.warehouse_ids ?? [],
+    };
   } catch {
-    return { role: null, warehouseIds: [] };
+    return { role: null, workspaceIds: [], warehouseIds: [] };
   }
 }
 
 // ---------------------------------------------------------------------------
 // Migrate dự phòng: workspace_records -> kk_* (KHÔNG xóa workspace_records)
-// Đã sửa L13, P7, P8, P10, P12, P13, P18
+// Đã vá P0-7 (KHÔNG báo done khi ghi lỗi hoặc thiếu khóa) &
+//       P0-8 (chỉ INSERT dòng chưa có, TUYỆT ĐỐI KHÔNG ghi đè dữ liệu mới hơn)
 // ---------------------------------------------------------------------------
 function isMissingTableError(error) {
   if (!error) return false;
   const code = String(error.code || '');
   const msg = String(error.message || '');
   return MISSING_TABLE_CODES.has(code) || /does not exist|schema cache|404/i.test(msg);
+}
+
+async function fetchExistingKeys(client, table, workspaceId, pageSize) {
+  const keys = new Set();
+  for (let from = 0; ; from += pageSize) {
+    const { data, error } = await client
+      .from(table)
+      .select('id,entity_key')
+      .eq('workspace_id', workspaceId)
+      .order('id', { ascending: true })
+      .range(from, from + pageSize - 1);
+    if (error) return { keys, error };
+    if (!data || data.length === 0) break;
+    for (const r of data) {
+      if (r.entity_key) keys.add(r.entity_key);
+    }
+    if (data.length < pageSize) break;
+  }
+  return { keys, error: null };
 }
 
 export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
@@ -886,10 +977,13 @@ export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
       legacy.push(...data);
       if (data.length < pageSize) break;
     }
-    if (readFailed) continue;
+    if (readFailed) {
+      summary.entities[type] = { source: 0, uniqueSource: 0, inserted: 0, skippedExisting: 0, target: 0, done: false, writeFailed: true };
+      continue;
+    }
 
     if (legacy.length === 0) {
-      summary.entities[type] = { source: 0, uniqueSource: 0, target: 0, done: true, skipped: true };
+      summary.entities[type] = { source: 0, uniqueSource: 0, inserted: 0, skippedExisting: 0, target: 0, done: true, skipped: true };
       continue;
     }
 
@@ -900,67 +994,91 @@ export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
     });
     const prepared = assignRowUidsByVariant(type, recs, workspaceId);
 
-    // 3. Đọc kk_* hiện có để lấy version (P18: rowToRecord đã giữ row_uid cho cả material_issue)
-    const existing = new Map();
-    let targetReadFailed = false;
-    for (let from = 0; ; from += pageSize) {
-      const { data, error } = await client
-        .from(table)
-        .select('*')
-        .eq('workspace_id', workspaceId)
-        .order('id', { ascending: true })
-        .range(from, from + pageSize - 1);
-      if (error) {
-        targetReadFailed = true;
-        summary.errors.push({ type, phase: 'read_target', code: error.code, error: error.message || String(error) });
-        break;
-      }
-      if (!data || data.length === 0) break;
-      for (const r of data) {
-        const rec = rowToRecord(table, r);
-        const k = r.entity_key || kkEntityKey(type, rec);
-        existing.set(k, rec);
-      }
-      if (data.length < pageSize) break;
-    }
-    if (targetReadFailed) continue;
-
-    // 4. Khử trùng trong cùng batch nguồn theo kkEntityKey trước khi ghi
-    const uniqueByKey = new Map();
-    for (const rec of prepared) {
-      const k = kkEntityKey(type, rec);
-      if (!uniqueByKey.has(k)) {
-        const cur = existing.get(k);
-        uniqueByKey.set(k, cur ? { ...rec, version: cur.version } : rec);
-      }
-    }
-    const deduped = [...uniqueByKey.values()];
-
-    // 5. Ghi chunk 500
-    for (let i = 0; i < deduped.length; i += CHUNK_SIZE) {
-      const chunk = deduped.slice(i, i + CHUNK_SIZE);
-      try {
-        await upsertChunk(client, table, chunk, workspaceId);
-      } catch (e) {
-        summary.errors.push({ type, phase: 'write', error: e.message || String(e) });
-        break;
-      }
-    }
-
-    // 6. Đếm lại target, đối chiếu uniqueSourceCount (P8)
-    const { count: targetCount, error: ce } = await client
-      .from(table)
-      .select('id', { count: 'exact', head: true })
-      .eq('workspace_id', workspaceId);
-    if (ce) {
-      summary.errors.push({ type, phase: 'count_target', error: ce.message || String(ce) });
+    // 3. Đọc danh sách entity_key hiện có trong kk_* (P0-8: bỏ qua dòng đã tồn tại, KHÔNG ghi đè!)
+    const { keys: existingKeys, error: targetReadErr } = await fetchExistingKeys(client, table, workspaceId, pageSize);
+    if (targetReadErr) {
+      summary.errors.push({ type, phase: 'read_target', code: targetReadErr.code, error: targetReadErr.message || String(targetReadErr) });
+      summary.entities[type] = { source: legacy.length, uniqueSource: 0, inserted: 0, skippedExisting: 0, target: 0, done: false, writeFailed: true };
       continue;
     }
 
-    const uniqueSourceCount = uniqueByKey.size;
-    const done = (targetCount ?? 0) >= uniqueSourceCount;
+    // 4. Khử trùng nguồn theo kkEntityKey và CHỈ lấy dòng chưa có trong kk_*
+    const uniqueByKey = new Map();
+    const toInsertRows = [];
+    let skippedExisting = 0;
+    let mapFailed = false;
+    for (const rec of prepared) {
+      let row;
+      try {
+        row = recordToRow(table, workspaceId, rec, { includeVersion: true, version: 1 });
+      } catch (e) {
+        mapFailed = true;
+        summary.errors.push({ type, phase: 'map', error: e.message || String(e) });
+        break;
+      }
+      const k = row.entity_key;
+      if (uniqueByKey.has(k)) continue;
+      uniqueByKey.set(k, row);
+      if (existingKeys.has(k)) {
+        skippedExisting += 1;
+        continue;
+      }
+      toInsertRows.push(row);
+    }
 
-    // 7. Ghi kk_migration_log (KHÔNG xóa workspace_records)
+    // 5. INSERT-only từng chunk 500 (nếu chunk đụng 23505 do chạy đồng thời -> insert từng dòng bỏ qua 23505)
+    let writeFailed = mapFailed;
+    let inserted = 0;
+    if (!writeFailed) {
+      for (let i = 0; i < toInsertRows.length; i += CHUNK_SIZE) {
+        const chunk = toInsertRows.slice(i, i + CHUNK_SIZE);
+        const { data, error } = await client.from(table).insert(chunk).select('id,version,entity_key');
+        if (!error) {
+          inserted += (data || chunk).length;
+          continue;
+        }
+        if (String(error.code || '') === '23505') {
+          for (const singleRow of chunk) {
+            const { error: singleErr } = await client.from(table).insert([singleRow]).select('id,version,entity_key');
+            if (!singleErr) {
+              inserted += 1;
+            } else if (String(singleErr.code || '') === '23505') {
+              skippedExisting += 1;
+            } else {
+              writeFailed = true;
+              summary.errors.push({ type, phase: 'write', code: singleErr.code, error: singleErr.message || String(singleErr) });
+              break;
+            }
+          }
+          if (writeFailed) break;
+        } else {
+          writeFailed = true;
+          summary.errors.push({ type, phase: 'write', code: error.code, error: error.message || String(error) });
+          break;
+        }
+      }
+    }
+
+    // 6. Đọc lại entity_key thực tế trong kk_* để xác nhận từng khóa nguồn (P0-7!)
+    const { keys: afterKeys, error: verifyErr } = await fetchExistingKeys(client, table, workspaceId, pageSize);
+    if (verifyErr) {
+      writeFailed = true;
+      summary.errors.push({ type, phase: 'verify_target', code: verifyErr.code, error: verifyErr.message || String(verifyErr) });
+    }
+    let missingCount = 0;
+    if (!verifyErr) {
+      for (const k of uniqueByKey.keys()) {
+        if (!afterKeys.has(k)) missingCount += 1;
+      }
+    } else {
+      missingCount = uniqueByKey.size;
+    }
+
+    const uniqueSourceCount = uniqueByKey.size;
+    const targetCount = verifyErr ? existingKeys.size : afterKeys.size;
+    const done = !writeFailed && missingCount === 0;
+
+    // 7. Ghi kk_migration_log (KHÔNG xóa workspace_records; KHÔNG mark done nếu writeFailed hoặc thiếu khóa)
     const { error: logErr } = await client
       .from('kk_migration_log')
       .upsert(
@@ -968,7 +1086,7 @@ export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
           entity_type: type,
           workspace_id: workspaceId,
           source_count: legacy.length,
-          target_count: targetCount ?? 0,
+          target_count: targetCount,
           done,
           migrated_at: done ? new Date().toISOString() : null,
         },
@@ -981,7 +1099,11 @@ export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
     summary.entities[type] = {
       source: legacy.length,
       uniqueSource: uniqueSourceCount,
-      target: targetCount ?? 0,
+      inserted,
+      skippedExisting,
+      missing: missingCount,
+      target: targetCount,
+      writeFailed,
       done,
     };
   }
@@ -990,7 +1112,6 @@ export async function migrateLegacyRecords(client, workspaceId, opts = {}) {
 }
 
 export async function ensureMigrated(client, workspaceId, opts = {}) {
-  // P12: chỉ he_thong chạy migrate
   const { role } = opts.role ? { role: opts.role } : await getMyRole(client);
   if (role !== 'he_thong') {
     return { skipped: true, reason: 'not_he_thong' };
@@ -1006,15 +1127,15 @@ export async function ensureMigrated(client, workspaceId, opts = {}) {
   const pending = TYPES.filter((t) => !doneSet.has(t));
   if (pending.length === 0) return { skipped: true, pending: [] };
 
-  // P10/P13: kiểm tra workspace_records có tồn tại không (bắt cả 42P01 và PGRST205/404)
   const probe = await client
     .from('workspace_records')
     .select('entity_type', { head: true, count: 'exact' })
     .limit(1);
   if (isMissingTableError(probe?.error)) {
     const now = new Date().toISOString();
+    const logErrors = [];
     for (const t of pending) {
-      await client.from('kk_migration_log').upsert(
+      const { error: upsertErr } = await client.from('kk_migration_log').upsert(
         {
           entity_type: t,
           workspace_id: workspaceId,
@@ -1025,6 +1146,10 @@ export async function ensureMigrated(client, workspaceId, opts = {}) {
         },
         { onConflict: 'entity_type,workspace_id' },
       );
+      if (upsertErr) logErrors.push({ type: t, error: upsertErr.message || String(upsertErr) });
+    }
+    if (logErrors.length) {
+      return { skipped: false, reason: 'log_write_error', errors: logErrors };
     }
     return { skipped: true, reason: 'no_legacy_table' };
   }
@@ -1038,23 +1163,30 @@ export async function ensureMigrated(client, workspaceId, opts = {}) {
 
 // ---------------------------------------------------------------------------
 // Polling 30 giây — máy khác thấy thay đổi dưới 1 phút
-// Đã sửa L35: fingerprint băm toàn bộ (id, version, updatedAt) của mọi dòng
+// Đã vá P0-9: fingerprint băm đầy đủ (id, row_uid, version, updatedAt) mọi entity
+//   + dates/warnings của workshopCounts; theo dõi consecutiveErrors/lastError
+//   và KHÔNG nuốt lỗi mạng.
 // ---------------------------------------------------------------------------
+function hashItemList(list) {
+  return list
+    .map((r) => `${r?.id ?? ''}:${r?.row_uid ?? ''}:${r?.version ?? ''}:${r?.updatedAt ?? ''}`)
+    .join(',');
+}
+
 export function stateFingerprint(state) {
   const parts = [];
   for (const k of Object.keys(state || {}).sort()) {
     if (k === '__meta') continue;
     const val = state[k];
     if (Array.isArray(val)) {
-      const sig = val.map((r) => `${r?.id ?? ''}:${r?.row_uid ?? ''}:${r?.version ?? ''}:${r?.updatedAt ?? ''}`).join(',');
-      parts.push(`${k}#${val.length}=${fnv1a64(sig)}`);
+      parts.push(`${k}#${val.length}=${fnv1a64(hashItemList(val))}`);
     } else if (k === 'workshopCounts' && val && Array.isArray(val.rows)) {
-      const sig = val.rows.map((r) => `${r?.id ?? ''}:${r?.row_uid ?? ''}:${r?.version ?? ''}:${r?.updatedAt ?? ''}`).join(',');
-      parts.push(`${k}#${val.rows.length}=${fnv1a64(sig)}`);
+      const extra = `${JSON.stringify(val.dates ?? null)}|${(val.warnings || []).length}`;
+      parts.push(`${k}#${val.rows.length}=${fnv1a64(`${hashItemList(val.rows)}|${extra}`)}`);
     } else if (val && typeof val === 'object') {
       const entries = Object.keys(val).sort().map((ek) => {
         const r = val[ek];
-        return `${ek}:${r?.version ?? ''}:${r?.updatedAt ?? ''}`;
+        return `${ek}:${r?.id ?? ''}:${r?.version ?? ''}:${r?.updatedAt ?? ''}`;
       }).join(',');
       parts.push(`${k}#${Object.keys(val).length}=${fnv1a64(entries)}`);
     }
@@ -1070,6 +1202,9 @@ export function startKkPolling(client, workspaceId, warehouseId, onChange, opts 
   let inFlight = false;
   let backoff = baseMs;
   let lastFp = null;
+  let consecutiveErrors = 0;
+  let lastError = null;
+  let lastSuccessAt = null;
 
   async function tick() {
     if (stopped || inFlight) return;
@@ -1079,15 +1214,27 @@ export function startKkPolling(client, workspaceId, warehouseId, onChange, opts 
       if (stopped) return;
       const fp = stateFingerprint(state);
       const changed = fp !== lastFp;
+      const recovered = consecutiveErrors > 0;
       lastFp = fp;
       backoff = baseMs;
+      consecutiveErrors = 0;
+      lastError = null;
+      lastSuccessAt = new Date().toISOString();
+      if (recovered && typeof opts.onStatusChange === 'function') {
+        try { opts.onStatusChange({ ok: true, consecutiveErrors: 0, lastError: null, lastSuccessAt }); } catch { /* ignore */ }
+      }
       if (changed && typeof onChange === 'function') {
         try { onChange(state, state.__meta); } catch { /* lỗi UI không làm chết poll */ }
       }
     } catch (e) {
+      consecutiveErrors += 1;
+      lastError = e;
       backoff = Math.min(backoff * 2, maxBackoffMs);
       if (typeof opts.onError === 'function') {
-        try { opts.onError(e, { nextBackoffMs: backoff }); } catch { /* ignore */ }
+        try { opts.onError(e, { nextBackoffMs: backoff, consecutiveErrors }); } catch { /* ignore */ }
+      }
+      if (typeof opts.onStatusChange === 'function') {
+        try { opts.onStatusChange({ ok: false, consecutiveErrors, lastError: e, nextBackoffMs: backoff, lastSuccessAt }); } catch { /* ignore */ }
       }
     } finally {
       inFlight = false;
@@ -1108,5 +1255,8 @@ export function startKkPolling(client, workspaceId, warehouseId, onChange, opts 
       }
     },
     get stopped() { return stopped; },
+    getStatus() {
+      return { stopped, inFlight, consecutiveErrors, lastError, lastSuccessAt, nextBackoffMs: backoff };
+    },
   };
 }

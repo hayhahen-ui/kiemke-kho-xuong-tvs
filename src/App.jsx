@@ -10,7 +10,7 @@ import { createTaskWorkbook, importTaskWorkbook, taskFilename } from './lib/task
 import { loadLocalState, saveLocalState } from './lib/local-db.js';
 import { supabase, cloudMode } from './lib/supabase.js';
 import { ensureMigrated, ensureWorkspace, friendlyErrorMessage, getMyRole, loadKkRecords, loadWorkspaceRecords, saveKkRecords, saveWorkspaceRecords, startKkPolling } from './lib/cloud.js';
-import { SNAPSHOT_DISCLAIMER, isCountEditable, listSnapshots, lockedMessage } from './lib/snapshot.js';
+import { SNAPSHOT_DISCLAIMER, isCountEditable, latestSnapshotForWarehouse, listSnapshots, lockedMessage } from './lib/snapshot.js';
 import { applyManualCount, calculateInventorySnapshot, readIssuedWorkbook, createIssuedTemplate, createSnapshotWorkbook, readCountWorkbook, readWorkshopCounts, createCountTemplate, compareSnapshotCounts, mergeRowsByMaterialName, readMaterialIssueWorkbook, readBomDemandWorkbook, buildStageExplanationRows, classifyWarehouseIssues } from './lib/inventory-snapshot.js';
 import { fetchRealDataBundle } from './lib/real-data.js';
 import { readWorkshopWipReport, reconcileWorkshopWip, createWipReconcileWorkbook } from './lib/wip-reconcile.js';
@@ -83,8 +83,10 @@ function App() {
   const [selectedWarehouse, setSelectedWarehouse] = useState('HOA_MAU_LAF');
   const [session, setSession] = useState(null);
   const [workspaceId, setWorkspaceId] = useState(null);
+  const [snapshots, setSnapshots] = useState([]);
   const [activeSnapshot, setActiveSnapshot] = useState(null);
   const [userRole, setUserRole] = useState(null);
+  const [syncError, setSyncError] = useState('');
   const [cloudLoading, setCloudLoading] = useState(cloudMode);
   const [saving, setSaving] = useState(false);
   const [loginError, setLoginError] = useState('');
@@ -171,17 +173,29 @@ function App() {
     setCloudLoading(true);
     try {
       if (USE_KK_SCHEMA) {
-        const { role } = await getMyRole(supabase);
+        const { role, workspaceIds } = await getMyRole(supabase);
         setUserRole(role);
         if (!role) {
           throw new Error('Tài khoản chưa được quản trị viên gán vai trò trong kk_user_roles.');
         }
         const workspace = DEFAULT_KK_WORKSPACE_ID;
+        if (!Array.isArray(workspaceIds) || !workspaceIds.includes(workspace)) {
+          throw new Error(`Tài khoản chưa được cấp quyền vào workspace "${workspace}".`);
+        }
         if (role === 'he_thong') {
-          await ensureMigrated(supabase, workspace, { role }).catch(() => {});
+          const mig = await ensureMigrated(supabase, workspace, { role });
+          if (mig?.summary?.errors?.length || mig?.reason === 'log_write_error' || mig?.reason === 'legacy_probe_error') {
+            setSyncError(`Cảnh báo migrate dữ liệu cũ: còn lỗi ở bước đối chiếu/ghi (${mig.reason || `${mig.summary.errors.length} lỗi`}).`);
+          }
         }
         const cloudData = await loadKkRecords(supabase, workspace);
-        const snaps = await listSnapshots(supabase, workspace).catch(() => []);
+        let snaps = [];
+        try {
+          snaps = await listSnapshots(supabase, workspace);
+        } catch (snapErr) {
+          setSyncError(friendlyErrorMessage(snapErr));
+        }
+        setSnapshots(snaps);
         setActiveSnapshot(snaps[0] || null);
         setWorkspaceId(workspace);
         setData({ ...emptyData(), ...cloudData });
@@ -208,8 +222,23 @@ function App() {
       null,
       (cloudData) => {
         setData((prev) => ({ ...emptyData(), ...cloudData, workshopWipReports: prev.workshopWipReports, confirmedWip: prev.confirmedWip }));
+        listSnapshots(supabase, workspaceId)
+          .then((snaps) => {
+            setSnapshots(snaps);
+            setActiveSnapshot(snaps[0] || null);
+          })
+          .catch((snapErr) => setSyncError(friendlyErrorMessage(snapErr)));
       },
-      { intervalMs: 30000, maxBackoffMs: 300000 },
+      {
+        intervalMs: 30000,
+        maxBackoffMs: 300000,
+        onError: (err, info) => {
+          setSyncError(`Mất đồng bộ tạm thời (${info.consecutiveErrors} lần): ${friendlyErrorMessage(err)}. Tự thử lại sau ${Math.round(info.nextBackoffMs / 1000)}s.`);
+        },
+        onStatusChange: (status) => {
+          if (status.ok) setSyncError('');
+        },
+      },
     );
     return () => handle.stop();
   }, [session?.user, workspaceId]);
@@ -228,8 +257,10 @@ function App() {
       if (newSession?.user) window.setTimeout(() => hydrateCloud(newSession.user), 0);
       else {
         setWorkspaceId(null);
+        setSnapshots([]);
         setActiveSnapshot(null);
         setUserRole(null);
+        setSyncError('');
         setData(emptyData());
         setCloudLoading(false);
       }
@@ -498,16 +529,20 @@ function App() {
       if (USE_KK_SCHEMA) {
         const [cloudData, snaps] = await Promise.all([
           loadKkRecords(supabase, workspaceId),
-          listSnapshots(supabase, workspaceId).catch(() => []),
+          listSnapshots(supabase, workspaceId),
         ]);
         setData({ ...emptyData(), ...cloudData });
-        setActiveSnapshot(snaps[0] || null);
+        setSnapshots(snaps);
+        setActiveSnapshot(latestSnapshotForWarehouse(snaps, selectedWarehouse) || snaps[0] || null);
+        setSyncError('');
       } else {
         setData(await loadWorkspaceRecords(supabase, workspaceId));
       }
       notify('Đã tải lại dữ liệu dùng chung.');
     } catch (error) {
-      notify(friendlyErrorMessage(error));
+      const msg = friendlyErrorMessage(error);
+      setSyncError(msg);
+      notify(msg);
     } finally {
       setCloudLoading(false);
     }
@@ -643,10 +678,11 @@ function App() {
 
         <div className="page-content">
           {!cloudMode && <div className="local-notice"><ShieldCheck size={17} /><span><strong>Đồng bộ tự động từ ổ O:.</strong> Nguồn: <code>O:\1 KHOI VAN HANH\BO PHAN KHO\KIEM KE KHO - XUONG</code>{data.bundleGeneratedAt ? ` · Cập nhật: ${new Date(data.bundleGeneratedAt).toLocaleString('vi-VN')}` : ''}.</span><button onClick={loadRealDataset} disabled={busyTask === 'real-bundle'}>{busyTask === 'real-bundle' ? 'Đang đồng bộ...' : 'Đồng bộ mới nhất'}</button></div>}
+          {cloudMode && syncError && <div className="mapping-warning" style={{ marginBottom: 12 }}><CircleAlert size={16} /><span>{syncError}</span></div>}
           {page === 'overview' && <Dashboard data={data} setPage={setPageSafe} onOpenWarehouse={openWarehouseSnapshot} />}
           {page === 'guide' && <GuidePage data={data} setPage={setPageSafe} onOpenWarehouse={openWarehouseSnapshot} />}
           {page === 'orders' && <OrdersPage data={data} onAdd={() => setModal('order')} onProgress={updateOrderProgress} />}
-          {page === 'snapshot' && <SnapshotPage data={data} selectedWarehouse={selectedWarehouse} setWarehouse={setSelectedWarehouse} onSaveCounts={saveWorkshopCounts} onSaveMaterialIssues={saveMaterialIssues} onSaveBomDemand={saveBomDemand} onOpenReconcile={() => setPageSafe('wip-reconcile')} activeSnapshot={activeSnapshot} userRole={userRole} />}
+          {page === 'snapshot' && <SnapshotPage data={data} selectedWarehouse={selectedWarehouse} setWarehouse={setSelectedWarehouse} onSaveCounts={saveWorkshopCounts} onSaveMaterialIssues={saveMaterialIssues} onSaveBomDemand={saveBomDemand} onOpenReconcile={() => setPageSafe('wip-reconcile')} activeSnapshot={latestSnapshotForWarehouse(snapshots, selectedWarehouse) || activeSnapshot} userRole={userRole} />}
           {page === 'wip-reconcile' && <WipReconcilePage data={data} onImportReport={saveWorkshopWipReports} onSaveConfirmed={saveConfirmedWip} onOpenWarehouse={openWarehouseSnapshot} />}
           {page === 'catalog' && <CatalogPage data={data} tab={catalogTab} setTab={setCatalogTab} onAddMaterial={() => setModal('material')} onAddBom={() => setModal('bom')} />}
           {page === 'norms' && <NormsPage data={data} onAdd={() => setModal('norm')} />}
@@ -1278,7 +1314,7 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
   const importIssued = async (file) => { try { const rows=await readIssuedWorkbook(file); setIssuedRows(rows); setIssuedFile(file.name); setError(''); } catch(e) { setIssuedRows([]); setIssuedFile(''); setError(e.message || 'Không đọc được file số đôi đã lĩnh.'); } };
   const importCount = async (file) => { if (!countEditable) { setError(lockNotice || 'Tài khoản của bạn không có quyền ghi số đếm.'); return; } try { const rows=await readCountWorkbook(file); const payload = { rows, warnings: [], dates: null }; setCustomCounts({ rows, file: file.name, notes: null }); if (onSaveCounts) await onSaveCounts(payload); setError(''); } catch(e) { setError(e.message || 'Không đọc được file kiểm đếm.');} };
   const importWorkshopCounts = async (file) => { if (!countEditable) { setError(lockNotice || 'Tài khoản của bạn không có quyền ghi số đếm.'); return; } try { const result=await readWorkshopCounts(file); setCustomCounts({ rows: result.rows, file: file.name, notes: result }); if (onSaveCounts) await onSaveCounts(result); setError(''); } catch(e) { setError(e.message || 'Không đọc được workbook thống kê.');} };
-  const importMaterialIssues = async (file) => { try { const result=await readMaterialIssueWorkbook(file); if (onSaveMaterialIssues) await onSaveMaterialIssues(result.rows, file.name); setError(''); } catch(e) { setError(e.message || 'Không đọc được file thực xuất kho tổng.'); } };
+  const importMaterialIssues = async (file) => { if (!countEditable) { setError(lockNotice || 'Tài khoản của bạn không có quyền ghi thực xuất.'); return; } try { const result=await readMaterialIssueWorkbook(file); if (onSaveMaterialIssues) await onSaveMaterialIssues(result.rows, file.name); setError(''); } catch(e) { setError(e.message || 'Không đọc được file thực xuất kho tổng.'); } };
   const importBomDemand = async (file) => { try { const result=await readBomDemandWorkbook(file, { workshopCounts: data.workshopCounts?.rows || [], materialIssues, materials: data.materials || [] }); if (onSaveBomDemand) await onSaveBomDemand(result.rows, file.name); setError(''); } catch(e) { setError(e.message || 'Không đọc được file DM nhu cầu theo BOM.'); } };
   const updateManualCount = async (row, rawValue) => {
     if (!countEditable) { setError(lockNotice || 'Tài khoản của bạn không có quyền ghi số đếm.'); return; }
@@ -1310,7 +1346,7 @@ function SnapshotPage({ data, selectedWarehouse, setWarehouse, onSaveCounts, onS
       {(selectedWarehouse === 'HOA_MAU_LVF' || selectedWarehouse === 'LVF') && <label>Công đoạn LVF<select value={lvfStage} onChange={e=>setLvfStage(e.target.value)}><option value="both">May + Gò — theo cột công đoạn của định mức</option><option value="may">May (cột V)</option><option value="go">Gò (cột W)</option></select></label>}
       {mode === 'issued' && <div><label className="button button-secondary button-small upload-control"><Upload size={14}/> Nhập file số đôi đã lĩnh<input type="file" accept=".xlsx" onChange={e=>{const f=e.target.files?.[0]; if(f)importIssued(f); e.target.value='';}}/></label> <button className="text-button" onClick={async()=>download(await createIssuedTemplate(),'Mau_So_Doi_Da_Linh.xlsx')}>Tải mẫu</button><p>{issuedFile ? `${issuedFile} · ${issuedRows.length} dòng` : 'Chưa nạp file số đôi đã lĩnh.'}</p></div>}
       <div className="field-span" style={{display:'flex',flexWrap:'wrap',gap:10,alignItems:'center'}}>
-        <label className="button button-secondary button-small upload-control"><Upload size={14}/> Import Thực xuất kho tổng (theo PO)<input type="file" accept=".xlsx,.xlsm" onChange={e=>{const f=e.target.files?.[0]; if(f)importMaterialIssues(f); e.target.value='';}}/></label>
+        <label className="button button-secondary button-small upload-control"><Upload size={14}/> Import Thực xuất kho tổng (theo PO)<input type="file" accept=".xlsx,.xlsm" disabled={!countEditable} onChange={e=>{const f=e.target.files?.[0]; if(f)importMaterialIssues(f); e.target.value='';}}/></label>
         <label className="button button-secondary button-small upload-control"><Upload size={14}/> Import DM Nhu cầu theo BOM (AE/AF)<input type="file" accept=".xlsx,.xlsm" onChange={e=>{const f=e.target.files?.[0]; if(f)importBomDemand(f); e.target.value='';}}/></label>
         <label className="button button-secondary button-small upload-control"><Upload size={14}/> Nhập kiểm đếm (file mẫu)<input type="file" accept=".xlsx" disabled={!countEditable} onChange={e=>{const f=e.target.files?.[0]; if(f)importCount(f); e.target.value='';}}/></label>
         <button className="text-button" onClick={async()=>download(await createCountTemplate(),'Mau_Kiem_Dem.xlsx')}>Tải mẫu</button>
